@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Outer gauge ring -->
+  <circle cx="64" cy="64" r="46" stroke="#6366F1" stroke-width="8" stroke-opacity="0.25"/>
+  <path d="M64 18 A46 46 0 1 1 24.16 87" stroke="#14B8A6" stroke-width="8" stroke-linecap="round"/>
+  <!-- Stacked token usage bars -->
+  <rect x="40" y="64" width="12" height="24" rx="4" fill="#6366F1"/>
+  <rect x="58" y="48" width="12" height="40" rx="4" fill="#818CF8"/>
+  <rect x="76" y="36" width="12" height="52" rx="4" fill="#14B8A6"/>
+  <!-- Indicator dot -->
+  <circle cx="82" cy="27" r="4" fill="#14B8A6"/>
+</svg>

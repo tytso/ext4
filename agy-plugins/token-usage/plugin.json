@@ -1,0 +1,12 @@
+{
+  "name": "token-usage",
+  "displayName": "Token Usage",
+  "version": "1.0.0",
+  "description": "Displays the total tokens consumed (input, cache read, output, and total) and every model used in the current Antigravity conversation, including subagents.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/token-usage",
+    "Show the total tokens and models consumed by this conversation",
+    "Break down token usage and cache hit rate by model for this session"
+  ]
+}

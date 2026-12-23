@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "token-usage-mcp": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp_server.py"
+      ]
+    }
+  }
+}
