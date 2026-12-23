@@ -1,0 +1,1106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Token Usage</title>
+  <style>
+    :root {
+      --bg-primary: var(--color-background-primary, #ffffff);
+      --bg-secondary: var(--color-background-secondary, #f5f6f8);
+      --bg-tertiary: var(--color-background-tertiary, #eceef2);
+      --bg-info: var(--color-background-info, #eef2ff);
+      --bg-success: var(--color-background-success, #ecfdf5);
+      --bg-warning: var(--color-background-warning, #fffbeb);
+      --bg-danger: var(--color-background-danger, #fef2f2);
+      --text-primary: var(--color-text-primary, #171923);
+      --text-secondary: var(--color-text-secondary, #4a5568);
+      --text-tertiary: var(--color-text-tertiary, #718096);
+      --text-info: var(--color-text-info, #4338ca);
+      --text-success: var(--color-text-success, #047857);
+      --text-warning: var(--color-text-warning, #b45309);
+      --text-danger: var(--color-text-danger, #b91c1c);
+      --border-primary: var(--color-border-primary, #d8dde6);
+      --border-secondary: var(--color-border-secondary, #e8ecf2);
+      --font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+      --bar-ok: #0d9488;
+      --bar-warn: #d97706;
+      --bar-low: #dc2626;
+      --accent: #6366f1;
+    }
+
+    :root[data-theme="dark"] {
+      --bg-primary: var(--color-background-primary, #111318);
+      --bg-secondary: var(--color-background-secondary, #181b22);
+      --bg-tertiary: var(--color-background-tertiary, #222631);
+      --bg-info: var(--color-background-info, #1e2240);
+      --bg-success: var(--color-background-success, #0d2b22);
+      --bg-warning: var(--color-background-warning, #33250c);
+      --bg-danger: var(--color-background-danger, #361414);
+      --text-primary: var(--color-text-primary, #f1f5f9);
+      --text-secondary: var(--color-text-secondary, #cbd5e1);
+      --text-tertiary: var(--color-text-tertiary, #94a3b8);
+      --text-info: var(--color-text-info, #a5b4fc);
+      --text-success: var(--color-text-success, #5eead4);
+      --text-warning: var(--color-text-warning, #fcd34d);
+      --text-danger: var(--color-text-danger, #fca5a5);
+      --border-primary: var(--color-border-primary, #2e3442);
+      --border-secondary: var(--color-border-secondary, #232836);
+      --bar-ok: #14b8a6;
+      --bar-warn: #f59e0b;
+      --bar-low: #ef4444;
+      --accent: #818cf8;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-family);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .app {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-width: 960px;
+      margin: 0 auto;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-secondary);
+    }
+
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .conv-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 999px;
+      padding: 2px 8px;
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle-label input {
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      border-color: var(--accent);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (min-width: 620px) {
+      .kpi-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    .kpi {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 8px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 550;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-tertiary);
+      margin-bottom: 3px;
+    }
+
+    .kpi-value {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+    }
+
+    .kpi-sub {
+      margin-top: 3px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-secondary);
+    }
+
+    .card-note {
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .quota-groups {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .quota-group-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 6px;
+    }
+
+    .quota-buckets {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+
+    @media (min-width: 520px) {
+      .quota-buckets {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .bucket {
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .bucket-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 5px;
+    }
+
+    .bucket-label {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text-primary);
+    }
+
+    .bucket-pct {
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bucket-pct.ok { color: var(--text-success); }
+    .bucket-pct.warn { color: var(--text-warning); }
+    .bucket-pct.low { color: var(--text-danger); }
+
+    .bar-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--bg-tertiary);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .bar-fill.ok { background: var(--bar-ok); }
+    .bar-fill.warn { background: var(--bar-warn); }
+    .bar-fill.low { background: var(--bar-low); }
+
+    .bucket-meta {
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--text-tertiary);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .summary-pre {
+      margin: 0;
+      padding: 8px 10px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      color: var(--text-secondary);
+    }
+
+    .muted-notice {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      background: var(--bg-primary);
+      border: 1px dashed var(--border-primary);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .error-banner {
+      background: var(--bg-danger);
+      color: var(--text-danger);
+      border: 1px solid var(--border-primary);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      white-space: pre-wrap;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border-secondary);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    th:first-child, td:first-child {
+      text-align: left;
+    }
+
+    th {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-tertiary);
+    }
+
+    tr.total-row td {
+      font-weight: 700;
+      border-bottom: none;
+      border-top: 1px solid var(--border-primary);
+      color: var(--text-primary);
+    }
+
+    .model-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--text-info);
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .chip {
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      color: var(--text-secondary);
+    }
+
+    .sub-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .sub-item {
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      border-radius: 6px;
+      padding: 7px 9px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .sub-left {
+      min-width: 0;
+    }
+
+    .sub-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-primary);
+    }
+
+    .sub-models {
+      font-size: 11px;
+      color: var(--text-tertiary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sub-right {
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--text-primary);
+    }
+
+    .status-line {
+      font-size: 11px;
+      color: var(--text-tertiary);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 2px;
+    }
+
+    .empty-state {
+      padding: 24px 14px;
+      text-align: center;
+      color: var(--text-tertiary);
+      font-size: 12.5px;
+      background: var(--bg-secondary);
+      border: 1px dashed var(--border-primary);
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="app">
+    <div class="header">
+      <div class="title-group">
+        <h1 class="title">Token Usage</h1>
+        <span id="conv-chip" class="conv-chip" hidden></span>
+      </div>
+      <div class="controls">
+        <label class="toggle-label" title="Include spawned subagent conversations">
+          <input id="subagents-toggle" type="checkbox" checked />
+          <span>Subagents</span>
+        </label>
+        <button id="refresh-btn" class="btn" type="button" hidden disabled>Refresh</button>
+      </div>
+    </div>
+
+    <div id="banner" class="error-banner" hidden></div>
+    <div id="content">
+      <div class="empty-state">Waiting for conversation usage data...</div>
+    </div>
+
+    <div class="status-line">
+      <span id="footer-note">Completed steps only; the in-flight response is recorded after the turn finishes.</span>
+      <span id="updated-at"></span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var PROTOCOL_VERSION = "2026-01-26";
+      var APP_NAME = "Token Usage";
+      var APP_VERSION = "1.1.0";
+      var TOOL_NAME = "get_conversation_token_usage";
+
+      var elConvChip = document.getElementById("conv-chip");
+      var elSubToggle = document.getElementById("subagents-toggle");
+      var elRefreshBtn = document.getElementById("refresh-btn");
+      var elBanner = document.getElementById("banner");
+      var elContent = document.getElementById("content");
+      var elUpdatedAt = document.getElementById("updated-at");
+
+      var state = {
+        initialized: false,
+        hostCapabilities: {},
+        hostContext: {},
+        toolArgs: {},
+        lastReport: null,
+        loading: false,
+        nextId: 1,
+        pending: new Map(),
+        lastSize: { width: 0, height: 0 },
+        resizeRaf: 0
+      };
+
+      function postToHost(payload) {
+        if (window.parent && typeof window.parent.postMessage === "function") {
+          window.parent.postMessage(payload, "*");
+        }
+      }
+
+      function applyHostContext(ctx) {
+        if (!ctx || typeof ctx !== "object") return;
+        state.hostContext = Object.assign({}, state.hostContext, ctx);
+        if (ctx.theme === "dark" || ctx.theme === "light") {
+          document.documentElement.setAttribute("data-theme", ctx.theme);
+        }
+        var vars = ctx.styles && ctx.styles.variables;
+        if (vars && typeof vars === "object") {
+          var keys = Object.keys(vars);
+          for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (typeof vars[k] === "string" && document.documentElement.style && document.documentElement.style.setProperty) {
+              document.documentElement.style.setProperty(k, vars[k]);
+            }
+          }
+        }
+      }
+
+      function sendRequest(method, params) {
+        var id = state.nextId++;
+        return new Promise(function (resolve, reject) {
+          state.pending.set(id, { resolve: resolve, reject: reject });
+          postToHost({
+            jsonrpc: "2.0",
+            id: id,
+            method: method,
+            params: params || {}
+          });
+        });
+      }
+
+      function sendNotification(method, params) {
+        postToHost({
+          jsonrpc: "2.0",
+          method: method,
+          params: params || {}
+        });
+      }
+
+      function makeEl(tag, className, text) {
+        var el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text !== undefined && text !== null) el.textContent = String(text);
+        return el;
+      }
+
+      function fmtInt(value) {
+        var n = Number(value);
+        if (!Number.isFinite(n)) return "0";
+        return Math.round(n).toLocaleString("en-US");
+      }
+
+      function fmtCompact(value) {
+        var n = Number(value);
+        if (!Number.isFinite(n)) return "0";
+        var abs = Math.abs(n);
+        if (abs >= 1000000) return (n / 1000000).toFixed(1) + "M";
+        if (abs >= 1000) return (n / 1000).toFixed(1) + "k";
+        return String(Math.round(n));
+      }
+
+      function fmtPct(value) {
+        var n = Number(value);
+        if (!Number.isFinite(n)) return "0.0%";
+        return n.toFixed(1) + "%";
+      }
+
+      function quotaTone(pct) {
+        if (pct >= 50) return "ok";
+        if (pct >= 20) return "warn";
+        return "low";
+      }
+
+      function clearChildren(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function showBanner(msg) {
+        if (!msg) {
+          elBanner.hidden = true;
+          elBanner.textContent = "";
+          return;
+        }
+        elBanner.hidden = false;
+        elBanner.textContent = String(msg);
+      }
+
+      function updateRefreshControl() {
+        var canCallTools = Boolean(state.hostCapabilities && state.hostCapabilities.serverTools);
+        elRefreshBtn.hidden = !canCallTools;
+        elRefreshBtn.disabled = !canCallTools || state.loading;
+        elRefreshBtn.textContent = state.loading ? "Refreshing..." : "Refresh";
+      }
+
+      function renderKpiGrid(report) {
+        var totals = report.combined_totals || report.totals || {};
+        var grid = makeEl("div", "kpi-grid");
+
+        var totalCard = makeEl("div", "kpi");
+        totalCard.appendChild(makeEl("div", "kpi-label", "Total Tokens"));
+        totalCard.appendChild(makeEl("div", "kpi-value", fmtInt(totals.total_tokens || 0)));
+        totalCard.appendChild(
+          makeEl(
+            "div",
+            "kpi-sub",
+            "in " + fmtCompact(totals.input_tokens || 0) +
+            " · cache " + fmtCompact(totals.cache_read_tokens || 0) +
+            " · out " + fmtCompact(totals.output_tokens || 0)
+          )
+        );
+        grid.appendChild(totalCard);
+
+        var ctxCard = makeEl("div", "kpi");
+        ctxCard.appendChild(makeEl("div", "kpi-label", "Latest Context"));
+        ctxCard.appendChild(makeEl("div", "kpi-value", fmtInt(report.latest_context_tokens || 0)));
+        ctxCard.appendChild(makeEl("div", "kpi-sub", report.latest_model || "none"));
+        grid.appendChild(ctxCard);
+
+        var cacheCard = makeEl("div", "kpi");
+        cacheCard.appendChild(makeEl("div", "kpi-label", "Cache Hit Rate"));
+        cacheCard.appendChild(makeEl("div", "kpi-value", fmtPct(totals.cache_hit_rate || 0)));
+        cacheCard.appendChild(makeEl("div", "kpi-sub", fmtCompact(totals.cache_read_tokens || 0) + " cached tokens"));
+        grid.appendChild(cacheCard);
+
+        var callsCard = makeEl("div", "kpi");
+        callsCard.appendChild(makeEl("div", "kpi-label", "Model Calls"));
+        callsCard.appendChild(makeEl("div", "kpi-value", fmtInt(totals.calls || 0)));
+        var mc = Number(totals.model_count || 0);
+        callsCard.appendChild(makeEl("div", "kpi-sub", mc + (mc === 1 ? " model" : " models")));
+        grid.appendChild(callsCard);
+
+        return grid;
+      }
+
+      function renderQuotaCard(quota) {
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Rolling Quota Remaining"));
+        if (quota && quota.fetched_at) {
+          hdr.appendChild(makeEl("span", "card-note", "Checked " + quota.fetched_at));
+        }
+        card.appendChild(hdr);
+
+        if (!quota) {
+          card.appendChild(makeEl("div", "muted-notice", "Quota reporting disabled for this request."));
+          return card;
+        }
+
+        if (!quota.available) {
+          card.appendChild(
+            makeEl("div", "muted-notice", "Quota unavailable: " + (quota.error || "unknown error"))
+          );
+          return card;
+        }
+
+        var groups = Array.isArray(quota.groups) ? quota.groups : [];
+        if (groups.length === 0) {
+          if (quota.summary_text) {
+            card.appendChild(makeEl("pre", "summary-pre", quota.summary_text));
+          } else {
+            card.appendChild(makeEl("div", "muted-notice", "No rolling quota buckets returned for this account."));
+          }
+          return card;
+        }
+
+        var groupList = makeEl("div", "quota-groups");
+        for (var i = 0; i < groups.length; i++) {
+          var group = groups[i];
+          var groupEl = makeEl("div", "quota-group");
+          var gTitle = makeEl("div", "quota-group-name", group.name || "Quota");
+          if (group.description) {
+            gTitle.setAttribute("title", group.description);
+          }
+          groupEl.appendChild(gTitle);
+
+          var buckets = Array.isArray(group.buckets) ? group.buckets : [];
+          var bucketsWrap = makeEl("div", "quota-buckets");
+          for (var j = 0; j < buckets.length; j++) {
+            var b = buckets[j];
+            var pct = Math.max(0, Math.min(100, Number(b.remaining_percent || 0)));
+            var tone = quotaTone(pct);
+
+            var bEl = makeEl("div", "bucket");
+            var top = makeEl("div", "bucket-top");
+            var labelText = b.window_label ? b.window_label + " Rolling" : (b.name || "Quota");
+            top.appendChild(makeEl("span", "bucket-label", labelText));
+            top.appendChild(makeEl("span", "bucket-pct " + tone, fmtPct(pct)));
+            bEl.appendChild(top);
+
+            var track = makeEl("div", "bar-track");
+            var fill = makeEl("div", "bar-fill " + tone);
+            fill.style.width = pct.toFixed(1) + "%";
+            track.appendChild(fill);
+            bEl.appendChild(track);
+
+            var meta = makeEl("div", "bucket-meta");
+            var resetLabel = b.resets_in ? "Resets in " + b.resets_in : "Reset time unavailable";
+            var resetSpan = makeEl("span", "", resetLabel);
+            if (b.reset_time) {
+              resetSpan.setAttribute("title", "UTC: " + b.reset_time);
+            }
+            meta.appendChild(resetSpan);
+            meta.appendChild(makeEl("span", "", fmtPct(b.used_percent !== undefined ? b.used_percent : 100 - pct) + " used"));
+            bEl.appendChild(meta);
+
+            bucketsWrap.appendChild(bEl);
+          }
+          groupEl.appendChild(bucketsWrap);
+          groupList.appendChild(groupEl);
+        }
+
+        card.appendChild(groupList);
+        return card;
+      }
+
+      function renderModelsCard(report) {
+        var models = report.combined_models || report.models || [];
+        var totals = report.combined_totals || report.totals || {};
+
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Models Consumed"));
+        card.appendChild(hdr);
+
+        if (!Array.isArray(models) || models.length === 0) {
+          card.appendChild(makeEl("div", "muted-notice", "No model usage steps recorded yet."));
+          return card;
+        }
+
+        var showCacheWrite = Number(totals.cache_creation_tokens || 0) > 0;
+        var showThinking = Number(totals.thinking_tokens || 0) > 0;
+
+        var wrap = makeEl("div", "table-wrap");
+        var table = makeEl("table");
+        var thead = makeEl("thead");
+        var headRow = makeEl("tr");
+        var headers = ["Model", "Calls", "Input", "Cache Read"];
+        if (showCacheWrite) headers.push("Cache Write");
+        headers.push("Output");
+        if (showThinking) headers.push("Thinking*");
+        headers.push("Total", "Cache %");
+
+        for (var h = 0; h < headers.length; h++) {
+          headRow.appendChild(makeEl("th", "", headers[h]));
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        var tbody = makeEl("tbody");
+        for (var i = 0; i < models.length; i++) {
+          var m = models[i];
+          var tr = makeEl("tr");
+          var modelTd = makeEl("td");
+          modelTd.appendChild(makeEl("span", "model-code", m.model || "unknown"));
+          tr.appendChild(modelTd);
+          tr.appendChild(makeEl("td", "", fmtInt(m.calls || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.input_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.cache_read_tokens || 0)));
+          if (showCacheWrite) tr.appendChild(makeEl("td", "", fmtInt(m.cache_creation_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.output_tokens || 0)));
+          if (showThinking) tr.appendChild(makeEl("td", "", fmtInt(m.thinking_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtInt(m.total_tokens || 0)));
+          tr.appendChild(makeEl("td", "", fmtPct(m.cache_hit_rate || 0)));
+          tbody.appendChild(tr);
+        }
+
+        var totalTr = makeEl("tr", "total-row");
+        totalTr.appendChild(makeEl("td", "", "Total"));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.calls || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.input_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.cache_read_tokens || 0)));
+        if (showCacheWrite) totalTr.appendChild(makeEl("td", "", fmtInt(totals.cache_creation_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.output_tokens || 0)));
+        if (showThinking) totalTr.appendChild(makeEl("td", "", fmtInt(totals.thinking_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtInt(totals.total_tokens || 0)));
+        totalTr.appendChild(makeEl("td", "", fmtPct(totals.cache_hit_rate || 0)));
+        tbody.appendChild(totalTr);
+
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        card.appendChild(wrap);
+
+        if (showThinking) {
+          card.appendChild(
+            makeEl("div", "card-note", "* Thinking tokens are informational and not added to Total.")
+          );
+        }
+        return card;
+      }
+
+      function renderSubagentsCard(report) {
+        var subagents = Array.isArray(report.subagents) ? report.subagents : [];
+        var unreadable = Array.isArray(report.unreadable_subagents) ? report.unreadable_subagents : [];
+        if (subagents.length === 0 && unreadable.length === 0) return null;
+
+        var card = makeEl("div", "card");
+        var hdr = makeEl("div", "card-header");
+        hdr.appendChild(makeEl("h2", "card-title", "Subagents"));
+        card.appendChild(hdr);
+
+        var mainTotals = report.totals || {};
+        var subTotals = report.subagent_totals || {};
+        var chips = makeEl("div", "chip-row");
+        chips.appendChild(
+          makeEl("span", "chip", "Main: " + fmtInt(mainTotals.total_tokens || 0) + " tokens")
+        );
+        chips.appendChild(
+          makeEl("span", "chip", "Subagents (" + subagents.length + "): " + fmtInt(subTotals.total_tokens || 0) + " tokens")
+        );
+        card.appendChild(chips);
+
+        var list = makeEl("div", "sub-list");
+        for (var i = 0; i < subagents.length; i++) {
+          var s = subagents[i];
+          var item = makeEl("div", "sub-item");
+          var left = makeEl("div", "sub-left");
+          var idLabel = (s.conversation_id || "unknown") + (s.role ? " · " + s.role : "");
+          left.appendChild(makeEl("div", "sub-id", idLabel));
+          var modelNames = (s.models || []).map(function (m) { return m.model; }).join(", ") || "none";
+          left.appendChild(makeEl("div", "sub-models", modelNames));
+          item.appendChild(left);
+          item.appendChild(makeEl("div", "sub-right", fmtInt((s.totals && s.totals.total_tokens) || 0)));
+          list.appendChild(item);
+        }
+
+        for (var j = 0; j < unreadable.length; j++) {
+          var u = unreadable[j];
+          var uItem = makeEl("div", "sub-item");
+          var uLeft = makeEl("div", "sub-left");
+          uLeft.appendChild(makeEl("div", "sub-id", (u.conversation_id || "unknown") + (u.role ? " · " + u.role : "")));
+          uLeft.appendChild(makeEl("div", "sub-models", "Inaccessible: " + (u.error || "unreadable")));
+          uItem.appendChild(uLeft);
+          uItem.appendChild(makeEl("div", "sub-right", "-"));
+          list.appendChild(uItem);
+        }
+
+        card.appendChild(list);
+        return card;
+      }
+
+      function renderReport(report) {
+        if (!report || typeof report !== "object") {
+          return;
+        }
+        state.lastReport = report;
+        showBanner("");
+
+        if (report.conversation_id) {
+          elConvChip.hidden = false;
+          elConvChip.textContent = report.conversation_id;
+          elConvChip.setAttribute("title", report.conversation_id);
+        } else {
+          elConvChip.hidden = true;
+        }
+
+        if (typeof report.include_subagents === "boolean") {
+          elSubToggle.checked = report.include_subagents;
+        }
+
+        clearChildren(elContent);
+        elContent.appendChild(renderKpiGrid(report));
+        elContent.appendChild(renderQuotaCard(report.quota));
+        elContent.appendChild(renderModelsCard(report));
+
+        var subCard = renderSubagentsCard(report);
+        if (subCard) elContent.appendChild(subCard);
+
+        elUpdatedAt.textContent = "Updated " + new Date().toLocaleTimeString();
+        notifySizeChanged();
+      }
+
+      function unwrapToolResult(params) {
+        if (!params || typeof params !== "object") return null;
+        if (params.structuredContent || params.isError || Array.isArray(params.content)) {
+          return params;
+        }
+        if (params.result && typeof params.result === "object") {
+          return params.result;
+        }
+        return params;
+      }
+
+      function handleToolResult(params) {
+        state.loading = false;
+        updateRefreshControl();
+
+        var res = unwrapToolResult(params);
+        if (!res) return;
+        if (res.isError) {
+          var errText = "Failed to load token usage.";
+          if (Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
+            errText = res.content[0].text;
+          }
+          showBanner(errText);
+          return;
+        }
+
+        var report = res.structuredContent;
+        if (!report && Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === "string") {
+          try {
+            report = JSON.parse(res.content[0].text);
+          } catch (e) {
+            report = null;
+          }
+        }
+        if (report && typeof report === "object") {
+          renderReport(report);
+        }
+      }
+
+      function buildRefreshArgs(forceRefreshQuota) {
+        var args = {
+          include_subagents: Boolean(elSubToggle.checked),
+          include_quota: true,
+          force_refresh_quota: Boolean(forceRefreshQuota),
+          format: "markdown"
+        };
+        if (state.toolArgs.conversation_id) {
+          args.conversation_id = state.toolArgs.conversation_id;
+        } else if (state.lastReport && state.lastReport.conversation_id) {
+          args.conversation_id = state.lastReport.conversation_id;
+        }
+        if (state.toolArgs.transcript_path) {
+          args.transcript_path = state.toolArgs.transcript_path;
+        }
+        if (state.toolArgs.app_data_dir) {
+          args.app_data_dir = state.toolArgs.app_data_dir;
+        }
+        return args;
+      }
+
+      function triggerRefresh(forceRefreshQuota) {
+        if (!state.hostCapabilities || !state.hostCapabilities.serverTools || state.loading) {
+          return Promise.resolve();
+        }
+        state.loading = true;
+        updateRefreshControl();
+        showBanner("");
+        return sendRequest("tools/call", {
+          name: TOOL_NAME,
+          arguments: buildRefreshArgs(forceRefreshQuota)
+        }).then(function (result) {
+          handleToolResult(result);
+        }).catch(function (err) {
+          state.loading = false;
+          updateRefreshControl();
+          showBanner("Refresh failed: " + (err && err.message ? err.message : String(err)));
+        });
+      }
+
+      function emitSizeNow() {
+        state.resizeRaf = 0;
+        var rect = document.body && document.body.getBoundingClientRect ? document.body.getBoundingClientRect() : null;
+        var width = rect ? Math.ceil(rect.width) : 0;
+        var height = rect ? Math.ceil(rect.height) : 0;
+        if (width <= 0 && height <= 0) return;
+        if (width === state.lastSize.width && height === state.lastSize.height) return;
+        state.lastSize = { width: width, height: height };
+        sendNotification("ui/notifications/size-changed", { width: width, height: height });
+      }
+
+      function notifySizeChanged() {
+        if (typeof window.requestAnimationFrame === "function") {
+          if (state.resizeRaf) return;
+          state.resizeRaf = window.requestAnimationFrame(emitSizeNow);
+        } else {
+          emitSizeNow();
+        }
+      }
+
+      function handleMessage(event) {
+        var msg = event && event.data;
+        if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+        // Response to a request initiated by this app
+        if (msg.id !== undefined && !msg.method) {
+          var pending = state.pending.get(msg.id);
+          if (!pending) return;
+          state.pending.delete(msg.id);
+          if (msg.error) {
+            pending.reject(new Error(msg.error.message || "RPC error"));
+          } else {
+            pending.resolve(msg.result);
+          }
+          return;
+        }
+
+        // Request from host to app
+        if (msg.id !== undefined && typeof msg.method === "string") {
+          if (msg.method === "ping" || msg.method === "ui/resource-teardown") {
+            postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+          } else {
+            postToHost({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32601, message: "Method not found: " + msg.method }
+            });
+          }
+          return;
+        }
+
+        // Notification from host to app
+        var method = msg.method;
+        var params = msg.params || {};
+        if (method === "ui/notifications/tool-input") {
+          if (params.arguments && typeof params.arguments === "object") {
+            state.toolArgs = Object.assign({}, state.toolArgs, params.arguments);
+          }
+          if (!state.lastReport) {
+            state.loading = true;
+            updateRefreshControl();
+            clearChildren(elContent);
+            elContent.appendChild(makeEl("div", "empty-state", "Loading conversation token usage and quota..."));
+          }
+        } else if (method === "ui/notifications/tool-result") {
+          handleToolResult(params);
+        } else if (method === "ui/notifications/tool-cancelled") {
+          state.loading = false;
+          updateRefreshControl();
+          if (!state.lastReport) {
+            clearChildren(elContent);
+            elContent.appendChild(makeEl("div", "empty-state", "Tool call was cancelled."));
+          }
+        } else if (method === "ui/notifications/host-context-changed") {
+          applyHostContext(params);
+        }
+      }
+
+      // Register listener before sending ui/initialize so no notification is missed.
+      window.addEventListener("message", handleMessage);
+
+      elRefreshBtn.addEventListener("click", function () {
+        triggerRefresh(true);
+      });
+
+      elSubToggle.addEventListener("change", function () {
+        triggerRefresh(false);
+      });
+
+      if (typeof ResizeObserver === "function" && document.body) {
+        var ro = new ResizeObserver(notifySizeChanged);
+        ro.observe(document.body);
+      }
+
+      window.__TOKEN_USAGE_APP__ = {
+        getState: function () { return state; },
+        refresh: function () { return triggerRefresh(true); },
+        renderReport: renderReport
+      };
+
+      sendRequest("ui/initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        appInfo: { name: APP_NAME, version: APP_VERSION },
+        appCapabilities: {}
+      }).then(function (result) {
+        state.initialized = true;
+        if (result && typeof result === "object") {
+          state.hostCapabilities = result.hostCapabilities || {};
+          applyHostContext(result.hostContext || {});
+        }
+        updateRefreshControl();
+        sendNotification("ui/notifications/initialized", {});
+        notifySizeChanged();
+      }).catch(function (err) {
+        showBanner("Initialization error: " + (err && err.message ? err.message : String(err)));
+      });
+    })();
+  </script>
+</body>
+</html>

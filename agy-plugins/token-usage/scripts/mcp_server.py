@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any, Dict, Mapping, Optional
+import time
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -15,18 +17,53 @@ if SCRIPT_DIR not in sys.path:
 import token_usage  # noqa: E402
 
 SERVER_NAME = "token-usage"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 TOOL_NAME = "get_conversation_token_usage"
+APP_URI = "ui://token-usage/app.html"
+APP_MIME_TYPE = "text/html;profile=mcp-app"
+DEFAULT_APP_HTML_PATH = Path(SCRIPT_DIR).resolve().parent / "ui" / "app.html"
+QUOTA_CACHE_TTL_SECONDS = 30.0
+
+_quota_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def clear_quota_cache() -> None:
+    """Clear the in-memory quota cache (useful in tests)."""
+    _quota_cache.clear()
+
+
+def _get_quota_cached(
+    force_refresh: bool = False,
+    agy_bin: Optional[str] = None,
+) -> Dict[str, Any]:
+    cache_key = agy_bin or os.environ.get("AGY_BIN") or "__default__"
+    now_mono = time.monotonic()
+    if not force_refresh:
+        cached = _quota_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < QUOTA_CACHE_TTL_SECONDS:
+            return cached[1]
+    fresh = token_usage.fetch_quota_usage(agy_bin=agy_bin)
+    _quota_cache[cache_key] = (now_mono, fresh)
+    return fresh
+
+
+def _read_app_html() -> str:
+    override = os.environ.get("TOKEN_USAGE_APP_HTML")
+    html_path = Path(override).expanduser() if override else DEFAULT_APP_HTML_PATH
+    return html_path.read_text(encoding="utf-8")
+
 
 TOOL_DEFINITION: Dict[str, Any] = {
     "name": TOOL_NAME,
     "description": (
         "Return the total number of tokens consumed (uncached input, cache read, "
-        "optional cache write, output, grand total, cache hit rate, and latest context size) "
-        "and every model used by the current Antigravity conversation, optionally including "
-        "spawned subagents. Pass conversation_id and app_data_dir from <user_information> "
-        "(or transcript_path) for exact scoping."
+        "optional cache write, output, grand total, cache hit rate, and latest context size), "
+        "every model used by the current Antigravity conversation (optionally including "
+        "spawned subagents), and the remaining 5-hour and weekly rolling quota from "
+        "`agy usage --json`. Pass conversation_id and app_data_dir from <user_information> "
+        "(or transcript_path) for exact scoping. In the Antigravity App, this tool also "
+        "opens/updates the interactive Token Usage side panel."
     ),
     "inputSchema": {
         "type": "object",
@@ -54,10 +91,26 @@ TOOL_DEFINITION: Dict[str, Any] = {
                 "description": "Include spawned subagent conversations in totals (default: true).",
                 "default": True,
             },
+            "include_quota": {
+                "type": "boolean",
+                "description": (
+                    "Fetch 5-hour and weekly rolling quota remaining via `agy usage --json` "
+                    "(default: true; cached for 30s)."
+                ),
+                "default": True,
+            },
+            "force_refresh_quota": {
+                "type": "boolean",
+                "description": "Bypass the 30s quota cache and re-query `agy usage --json` (default: false).",
+                "default": False,
+            },
             "format": {
                 "type": "string",
-                "enum": ["markdown", "json", "text"],
-                "description": "Text presentation format for the tool result (default: markdown).",
+                "enum": ["markdown", "artifact", "json", "text"],
+                "description": (
+                    "Text presentation format for the tool result (default: markdown). "
+                    "Use 'artifact' for a rich dashboard suitable for the Antigravity Artifacts side panel."
+                ),
                 "default": "markdown",
             },
         },
@@ -68,6 +121,14 @@ TOOL_DEFINITION: Dict[str, Any] = {
         "destructiveHint": False,
         "idempotentHint": True,
         "openWorldHint": False,
+    },
+    "_meta": {
+        "ui": {"resourceUri": APP_URI},
+        "com.google.antigravity/ui": {
+            "entrypoints": [
+                {"type": "aux_pane", "title": "Token Usage"}
+            ]
+        },
     },
 }
 
@@ -107,6 +168,8 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
         "transcript_path",
         "app_data_dir",
         "include_subagents",
+        "include_quota",
+        "force_refresh_quota",
         "format",
     }
     unknown = sorted(set(arguments.keys()) - allowed_keys)
@@ -117,6 +180,8 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
     tx_path = arguments.get("transcript_path")
     app_data_dir = arguments.get("app_data_dir")
     include_subagents = arguments.get("include_subagents", True)
+    include_quota = arguments.get("include_quota", True)
+    force_refresh_quota = arguments.get("force_refresh_quota", False)
     fmt = arguments.get("format", "markdown")
 
     if conv_id is not None and not isinstance(conv_id, str):
@@ -127,8 +192,14 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
         return _tool_error("app_data_dir must be a string.")
     if not isinstance(include_subagents, bool):
         return _tool_error("include_subagents must be a boolean.")
-    if fmt not in ("markdown", "json", "text"):
-        return _tool_error("format must be one of: markdown, json, text.")
+    if not isinstance(include_quota, bool):
+        return _tool_error("include_quota must be a boolean.")
+    if not isinstance(force_refresh_quota, bool):
+        return _tool_error("force_refresh_quota must be a boolean.")
+    if fmt not in ("markdown", "artifact", "json", "text"):
+        return _tool_error("format must be one of: markdown, artifact, json, text.")
+
+    quota_data = _get_quota_cached(force_refresh=force_refresh_quota) if include_quota else None
 
     try:
         report = token_usage.analyze_conversation(
@@ -136,11 +207,15 @@ def _handle_tool_call(params: Mapping[str, Any]) -> Dict[str, Any]:
             conversation_id=conv_id or None,
             app_data_dir=app_data_dir or None,
             include_subagents=include_subagents,
+            include_quota=False,
+            quota_data=quota_data,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         return _tool_error(str(exc))
 
-    if fmt == "json":
+    if fmt == "artifact":
+        rendered = token_usage.format_artifact(report)
+    elif fmt == "json":
         rendered = token_usage.format_json(report)
     elif fmt == "text":
         rendered = token_usage.format_text(report)
@@ -189,6 +264,7 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
                 "protocolVersion": protocol_version,
                 "capabilities": {
                     "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
                 },
                 "serverInfo": {
                     "name": SERVER_NAME,
@@ -207,7 +283,45 @@ def handle_message(msg: Any) -> Optional[Dict[str, Any]]:
         return _jsonrpc_result(req_id, _handle_tool_call(params))
 
     if method == "resources/list":
-        return _jsonrpc_result(req_id, {"resources": []})
+        return _jsonrpc_result(
+            req_id,
+            {
+                "resources": [
+                    {
+                        "uri": APP_URI,
+                        "name": "Token Usage Panel",
+                        "description": (
+                            "Interactive side panel showing conversation token usage, "
+                            "models consumed, and 5-hour/weekly rolling quota."
+                        ),
+                        "mimeType": APP_MIME_TYPE,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            },
+        )
+
+    if method == "resources/read":
+        uri = params.get("uri")
+        if uri != APP_URI:
+            return _jsonrpc_error(req_id, -32602, f"Unknown resource URI: {uri!r}")
+        try:
+            html_text = _read_app_html()
+        except OSError as exc:
+            return _jsonrpc_error(req_id, -32603, f"Failed to read UI resource: {exc}")
+        return _jsonrpc_result(
+            req_id,
+            {
+                "contents": [
+                    {
+                        "uri": APP_URI,
+                        "mimeType": APP_MIME_TYPE,
+                        "text": html_text,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            },
+        )
 
     if method == "prompts/list":
         return _jsonrpc_result(req_id, {"prompts": []})

@@ -1,8 +1,8 @@
 {
   "name": "token-usage",
   "displayName": "Token Usage",
-  "version": "1.0.0",
-  "description": "Displays the total tokens consumed (input, cache read, output, and total) and every model used in the current Antigravity conversation, including subagents.",
+  "version": "1.2.0",
+  "description": "Displays conversation token totals, per-model breakdowns (including subagents), and 5-hour/weekly rolling quota remaining — with an interactive side panel in the Antigravity App and an Artifacts-tab side-panel dashboard fallback for Remote Control / headless agy.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/token-usage",

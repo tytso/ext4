@@ -1,30 +1,60 @@
 # Token Usage Plugin for Antigravity
 
-Displays the total number of tokens consumed and every model used in the current
-Antigravity conversation, including spawned subagents.
+Displays the total number of tokens consumed, every model used in the current
+Antigravity conversation (including spawned subagents), and the remaining
+5-hour and weekly rolling account quota — in chat, as an interactive **side
+panel** (`aux_pane`) in the Antigravity App, and as a pinned **Artifacts-tab
+side-panel dashboard** (`token_usage.md`) on `antigravity.google.com` Remote
+Control / headless `agy`.
 
 ## Features
 
+- **Interactive side panel (MCP App)**: Serves a self-contained HTML/CSS/JS UI
+  (`ui://token-usage/app.html`, `text/html;profile=mcp-app`) from
+  `scripts/mcp_server.py` with an `aux_pane` entrypoint. Auto-opens when invoked
+  in the Antigravity App, is also openable from the side pane **`+` menu**, and
+  includes a **Subagents** toggle and on-demand **Refresh** button (no
+  background polling).
+- **Artifacts-tab side-panel fallback**: Supports `format: "artifact"` (rich
+  GitHub Flavored Markdown with summary table, Unicode quota progress bars, and
+  low-quota `[!WARNING]` alerts) written to
+  `<Artifact Directory Path>/token_usage.md` so Remote Control
+  (`antigravity.google.com`) and headless `agy` users get a persistent side
+  panel in the **Artifacts** tab.
 - **Per-model breakdown**: Lists every model identifier invoked in the
   conversation along with call count, uncached input tokens, cache read tokens,
   optional cache write tokens, output tokens, total tokens, and cache hit rate.
 - **Exact Antigravity token accounting**: Treats `input_tokens` (uncached) and
   `cache_read_tokens` as disjoint counts (`total = input + cache_read + cache_write + output`),
   with optional `thinking_tokens` shown for reference without double-counting.
-- **Latest context window size**: Reports the total context + output size of the
-  most recent recorded model step.
+- **5-hour & weekly rolling quota**: Queries the official `agy usage --json`
+  command (cached in-memory for 30s inside the MCP server) and renders
+  remaining percentages, progress bars, and reset countdowns.
 - **Subagent aggregation**: Discovers `invoke_subagent` / `run_workflow` child
   conversations (including truncated log fallback via `transcript_full.jsonl`)
   and rolls them into combined totals while showing a main-vs-subagent table.
-- **Zero dependencies**: Pure Python 3 standard library (Python 3.9+).
+- **Zero dependencies**: Pure Python 3 standard library (Python 3.9+) and a
+  single-file vanilla HTML/CSS/JS MCP App (no `npm` or `pip` packages required).
 
 ## Usage
 
-### 1. Slash command / Skill
+### 1. Slash command / Skill & Side Panel
 
 Invoke `/token-usage` in chat, or ask naturally:
 
-> Show the total tokens and models consumed by this conversation.
+> Show the total tokens, models consumed, and remaining quota for this conversation.
+
+- **Antigravity App**: Opens or updates the **Token Usage** tab in the
+  auxiliary side pane (`aux_pane`) and writes/updates `token_usage.md` in the
+  **Artifacts** pane.
+- **Remote Control (`antigravity.google.com`) & Headless `agy`**: Because
+  headless CLI daemons do not mount `ui://` MCP App iframes, `/token-usage`
+  writes/updates `<Artifact Directory Path>/token_usage.md` as a user-facing
+  artifact in the right-hand **Artifacts** side pane and replies in chat with
+  a compact 1-line headline + link to `token_usage.md`. Re-running
+  `/token-usage` refreshes the artifact in place.
+- **Antigravity CLI (TUI) / IDE extensions**: Non-UI hosts display the Markdown
+  report directly in chat when no Artifacts pane is active.
 
 ### 2. MCP Tool (`token-usage-mcp`)
 
@@ -35,44 +65,96 @@ The plugin registers a read-only stdio MCP server exposing:
   - `transcript_path` *(string, optional)*: Explicit `transcript.jsonl` path.
   - `app_data_dir` *(string, optional)*: Override Antigravity app data root.
   - `include_subagents` *(boolean, default `true`)*: Aggregate subagent usage.
-  - `format` *(`"markdown"` | `"json"` | `"text"`, default `"markdown"`)*: Output format.
+  - `include_quota` *(boolean, default `true`)*: Query 5-hour/weekly quota via
+    `agy usage --json` (cached for 30 seconds).
+  - `force_refresh_quota` *(boolean, default `false`)*: Bypass the 30s cache.
+  - `format` *(`"markdown"` | `"artifact"` | `"json"` | `"text"`, default `"markdown"`)*:
+    Text output format (`"artifact"` renders the dashboard with Unicode quota
+    progress bars and alerts for the Artifacts side pane).
+
+And the UI resource:
+
+- `ui://token-usage/app.html` (`text/html;profile=mcp-app`) — set
+  `TOKEN_USAGE_APP_HTML` to point at an alternate file during UI development.
 
 ### 3. Standalone CLI
 
 ```bash
-# Auto-detects ANTIGRAVITY_CONVERSATION_ID / ANTIGRAVITY_APP_DATA_DIR
+# Auto-detects ANTIGRAVITY_CONVERSATION_ID / ANTIGRAVITY_APP_DATA_DIR and queries quota
 python3 scripts/token_usage.py
 
-# Plain text, JSON, or single-line status format
+# Artifacts dashboard, plain text, JSON, or single-line status format
+python3 scripts/token_usage.py --format artifact
 python3 scripts/token_usage.py --format text
 python3 scripts/token_usage.py --format json
 python3 scripts/token_usage.py --format statusline
 
-# Inspect a specific conversation without subagents
-python3 scripts/token_usage.py --conversation-id <uuid> --no-subagents
+# Skip quota lookup or exclude subagents
+python3 scripts/token_usage.py --no-quota --no-subagents
+
+# All conversations active in the last 24 hours (default)
+python3 scripts/token_usage.py --all
+
+# Custom hour window, or current 5-hour / weekly rolling quota bucket
+python3 scripts/token_usage.py --all 48
+python3 scripts/token_usage.py --all 5h
+python3 scripts/token_usage.py --all weekly
+python3 scripts/token_usage.py --all --hours 5h --format text
 ```
 
 ### 4. Optional `agy` CLI Live Status Line
 
-Display live token and model usage in the `agy` terminal status bar:
+Display live token and model usage in the `agy` terminal status bar (does
+**not** invoke `agy usage --json` on status-line refresh ticks):
 
 ```text
-/statusline python3 /path/to/token-usage/scripts/statusline.py
+/statusline /path/to/token-usage/scripts/statusline.py
 ```
 
-Example output:
+Or add to `~/.gemini/antigravity-cli/settings.json`:
 
-```text
-Tokens: 547.9k (in 102.6k | cache 436.7k | out 8.7k) | Models: gemini-pro-orchestrator-neon
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "python3 /path/to/token-usage/scripts/statusline.py",
+    "enabled": true
+  }
+}
 ```
 
-## Installation & Validation
+## Account-Plan Quota Notes
 
-Workspace discovery is already enabled inside this repository via
-`.agents/plugins.json`. To install globally across all workspaces:
+- **Personal Google AI Pro / Ultra**: Shows both **5-hour** and **weekly**
+  rolling quota buckets and reset countdowns per model group.
+- **Personal Free / Google AI Plus**: Shows the weekly bucket only.
+- **Google Workspace (Team Standard / Premium / PAYG)**: Consumer 5h/weekly
+  buckets do not apply; displays the returned quota summary text instead.
+- **BYOK (Gemini API key) / GCP PAYG / offline / sandboxed**: Degrades cleanly
+  with a short **Quota unavailable** notice while still showing all token and
+  model statistics.
+
+## Installation, Reloading & Validation
+
+Workspace discovery is enabled in this repository via `.agents/plugins.json`.
+To install or update the global copy across all workspaces (`~/.gemini/config/plugins/token-usage`):
 
 ```bash
 agy plugin install /path/to/token-usage
+```
+*(If `agy` reports it is already installed, run `agy plugin uninstall token-usage` first, then `agy plugin install /path/to/token-usage`.)*
+
+If `token-usage_token-usage-mcp` was already running from an earlier version,
+restart it from **MCP Servers** settings (or restart Antigravity) so the host
+picks up `v1.2.0` (`format: "artifact"`, `resources`, and the `aux_pane`
+entrypoint). You can also ask the running language server to restart just this
+server:
+
+```bash
+curl -sf -H "Content-Type: application/json" \
+  -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+  -d '{"serverName": "token-usage_token-usage-mcp"}' \
+  "http://${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"
 ```
 
 To validate the plugin manifest and layout:

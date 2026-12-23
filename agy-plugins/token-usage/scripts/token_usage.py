@@ -11,9 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import shutil
+import sqlite3
+import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
@@ -40,6 +45,493 @@ DEFAULT_APP_DATA_SUBDIRS = (
     "antigravity",
     "antigravity-ide",
 )
+
+DEFAULT_ALL_HOURS = 24.0
+_ALL_DEFAULT_SENTINEL = "__DEFAULT__"
+BUCKET_WINDOW_ALIASES: Dict[str, str] = {
+    "5h": "5h",
+    "5hr": "5h",
+    "5-hour": "5h",
+    "5hour": "5h",
+    "weekly": "weekly",
+    "week": "weekly",
+}
+BUCKET_DURATIONS: Dict[str, timedelta] = {
+    "5h": timedelta(hours=5),
+    "weekly": timedelta(days=7),
+}
+PBTXT_TITLE_RE = re.compile(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def find_agy_executable(
+    agy_bin: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Locate an executable agy CLI binary, or return None if unavailable."""
+    environ = env if env is not None else os.environ
+    home = Path(environ.get("HOME") or str(Path.home()))
+    candidates: List[str] = []
+
+    if agy_bin:
+        candidates.append(agy_bin)
+    env_agy_bin = environ.get("AGY_BIN")
+    if env_agy_bin:
+        candidates.append(env_agy_bin)
+    env_agentapi = environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if env_agentapi:
+        candidates.append(env_agentapi)
+
+    which_path = shutil.which("agy", path=environ.get("PATH") if env is not None else None)
+    if which_path:
+        candidates.append(which_path)
+
+    candidates.append(str(home / ".local" / "bin" / "agy"))
+    candidates.append("/usr/local/bin/agy")
+
+    seen: Set[str] = set()
+    for raw in candidates:
+        expanded = str(Path(raw).expanduser())
+        norm = os.path.normpath(expanded)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    return None
+
+
+def _utc_now(now: Optional[datetime] = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _format_resets_in(delta_seconds: float) -> str:
+    if delta_seconds <= 0:
+        return "now"
+    if delta_seconds < 60:
+        return "<1m"
+    total_minutes = int(delta_seconds // 60)
+    if total_minutes < 60:
+        return f"{total_minutes}m"
+    hours, mins = divmod(total_minutes, 60)
+    if hours < 24:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    days, rem_hours = divmod(hours, 24)
+    return f"{days}d {rem_hours}h" if rem_hours else f"{days}d"
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_timestamp(raw_ts: Any) -> Optional[datetime]:
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text:
+        return None
+    iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso_text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    # Ignore epoch sentinel values emitted for uninitialized buckets.
+    if dt.year <= 1971:
+        return None
+    return dt
+
+
+def _parse_reset_time(raw_ts: Any, now: datetime) -> Tuple[Optional[str], Optional[str]]:
+    dt = _parse_iso_timestamp(raw_ts)
+    if dt is None:
+        return None, None
+    formatted = _format_utc_iso(dt)
+    resets_in = _format_resets_in((dt - now).total_seconds())
+    return formatted, resets_in
+
+
+def parse_time_window_spec(raw: Optional[str]) -> Dict[str, Any]:
+    """Parse a CLI time window spec (positive hours, '5h', or 'weekly')."""
+    if raw is None or raw == _ALL_DEFAULT_SENTINEL:
+        return {"mode": "hours", "spec": "24", "hours": DEFAULT_ALL_HOURS}
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+        )
+    text = raw.strip()
+    if not text:
+        raise ValueError(
+            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+        )
+    lowered = text.lower()
+    if lowered in BUCKET_WINDOW_ALIASES:
+        canonical = BUCKET_WINDOW_ALIASES[lowered]
+        hours = BUCKET_DURATIONS[canonical].total_seconds() / 3600.0
+        return {"mode": canonical, "spec": canonical, "hours": hours}
+    try:
+        val = float(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+        ) from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(
+            f"Invalid time window {raw!r}: expected a positive number of hours, '5h', or 'weekly'."
+        )
+    return {"mode": "hours", "spec": f"{val:g}", "hours": val}
+
+
+def resolve_time_window(
+    spec: Optional[str],
+    quota_data: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+    no_quota: bool = False,
+) -> Tuple[Dict[str, Any], datetime, datetime]:
+    """Resolve a time window spec into JSON-safe metadata and UTC (since, until) bounds."""
+    until_dt = _utc_now(now)
+    parsed = parse_time_window_spec(spec)
+    mode = parsed["mode"]
+
+    if mode == "hours":
+        hours = float(parsed["hours"])
+        since_dt = until_dt - timedelta(hours=hours)
+        unit = "hour" if hours == 1.0 else "hours"
+        label = f"Last {hours:g} {unit}"
+        return (
+            {
+                "spec": parsed["spec"],
+                "mode": "hours",
+                "label": label,
+                "hours": hours,
+                "since": _format_utc_iso(since_dt),
+                "until": _format_utc_iso(until_dt),
+                "reset_time": None,
+                "bucket_groups": [],
+                "fallback_reason": None,
+            },
+            since_dt,
+            until_dt,
+        )
+
+    duration = BUCKET_DURATIONS[mode]
+    duration_label = "5 hours" if mode == "5h" else "7 days (168 hours)"
+    label = (
+        "Current 5-Hour Rolling Bucket"
+        if mode == "5h"
+        else "Current Weekly Rolling Bucket"
+    )
+
+    all_matching: List[Dict[str, Any]] = []
+    active_matching: List[Dict[str, Any]] = []
+    if quota_data is not None and quota_data.get("available"):
+        for group in quota_data.get("groups") or []:
+            if not isinstance(group, Mapping):
+                continue
+            group_name = str(group.get("name") or "Quota").strip() or "Quota"
+            for bucket in group.get("buckets") or []:
+                if not isinstance(bucket, Mapping):
+                    continue
+                if str(bucket.get("window") or "").strip().lower() != mode:
+                    continue
+                reset_dt = _parse_iso_timestamp(bucket.get("reset_time"))
+                if reset_dt is None:
+                    continue
+                start_dt = reset_dt - duration
+                raw_frac = bucket.get("remaining_fraction", 1.0)
+                if isinstance(raw_frac, bool) or not isinstance(raw_frac, (int, float)):
+                    frac = 1.0
+                else:
+                    frac = max(0.0, min(1.0, float(raw_frac)))
+                raw_pct = bucket.get("remaining_percent")
+                if isinstance(raw_pct, bool) or not isinstance(raw_pct, (int, float)):
+                    rem_pct = round(frac * 100.0, 1)
+                else:
+                    rem_pct = float(raw_pct)
+                entry = {
+                    "group": group_name,
+                    "window": mode,
+                    "remaining_percent": rem_pct,
+                    "start_dt": start_dt,
+                    "reset_dt": reset_dt,
+                    "since": _format_utc_iso(start_dt),
+                    "reset_time": _format_utc_iso(reset_dt),
+                    "resets_in": _format_resets_in((reset_dt - until_dt).total_seconds()),
+                }
+                all_matching.append(entry)
+                if frac < 1.0 or (start_dt < until_dt - timedelta(seconds=60) and reset_dt >= until_dt):
+                    active_matching.append(entry)
+
+    def _public_bucket_groups(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {
+                "group": e["group"],
+                "window": e["window"],
+                "remaining_percent": e["remaining_percent"],
+                "since": e["since"],
+                "reset_time": e["reset_time"],
+                "resets_in": e["resets_in"],
+            }
+            for e in entries
+        ]
+
+    selected = active_matching if active_matching else all_matching
+    if selected:
+        selected.sort(key=lambda e: (e["start_dt"], e["reset_dt"], e["group"]))
+        since_dt = min(selected[0]["start_dt"], until_dt)
+        reset_time = selected[0]["reset_time"]
+        bucket_groups = _public_bucket_groups(selected)
+        fallback_reason: Optional[str] = None
+    else:
+        since_dt = until_dt - duration
+        reset_time = None
+        bucket_groups = []
+        if no_quota:
+            fallback_reason = f"--no-quota specified; using trailing {duration_label}"
+        elif quota_data is not None and not quota_data.get("available"):
+            err = quota_data.get("error") or "unknown error"
+            fallback_reason = f"quota unavailable ({err}); using trailing {duration_label}"
+        else:
+            fallback_reason = (
+                f"no {mode} quota bucket reported by agy usage; using trailing {duration_label}"
+            )
+
+    hours = max(0.0, (until_dt - since_dt).total_seconds() / 3600.0)
+    return (
+        {
+            "spec": parsed["spec"],
+            "mode": mode,
+            "label": label,
+            "hours": round(hours, 2),
+            "since": _format_utc_iso(since_dt),
+            "until": _format_utc_iso(until_dt),
+            "reset_time": reset_time,
+            "bucket_groups": bucket_groups,
+            "fallback_reason": fallback_reason,
+        },
+        since_dt,
+        until_dt,
+    )
+
+
+def _window_sort_key(window: str, idx: int) -> Tuple[int, int]:
+    lowered = window.lower()
+    if lowered == "5h":
+        return (0, idx)
+    if lowered == "weekly":
+        return (1, idx)
+    return (2, idx)
+
+
+def _window_label(window: str, fallback_name: str) -> str:
+    lowered = window.lower()
+    if lowered == "5h":
+        return "5-Hour"
+    if lowered == "weekly":
+        return "Weekly"
+    return fallback_name or window or "Quota"
+
+
+def _unavailable_quota(error: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+    ts = _utc_now(now)
+    return {
+        "available": False,
+        "source": "agy usage --json",
+        "fetched_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "description": None,
+        "summary_text": None,
+        "groups": [],
+        "error": error,
+    }
+
+
+def _clean_subprocess_error(output: str, returncode: int) -> str:
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith("Failed to start:"):
+            msg = line
+            return msg[:177] + "..." if len(msg) > 180 else msg
+    for line in reversed(lines):
+        if "read-only file system" in line.lower():
+            msg = line
+            return msg[:177] + "..." if len(msg) > 180 else msg
+    if lines:
+        msg = lines[-1]
+        return msg[:177] + "..." if len(msg) > 180 else msg
+    return f"agy usage exited with status {returncode}"
+
+
+def parse_agy_usage_json(
+    payload: Any,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Normalize JSON output from `agy usage --json` into a structured quota dict."""
+    ts = _utc_now(now)
+    if not isinstance(payload, Mapping):
+        return _unavailable_quota("Unexpected non-object quota JSON payload", now=ts)
+
+    status = payload.get("status")
+    if isinstance(status, str) and status and status.upper() != "SUCCESS":
+        err = payload.get("error") or payload.get("response") or f"status={status}"
+        return _unavailable_quota(str(err).strip()[:180], now=ts)
+
+    command = payload.get("command")
+    data: Optional[Mapping[str, Any]] = None
+    if isinstance(command, Mapping) and isinstance(command.get("data"), Mapping):
+        data = command["data"]
+    elif isinstance(payload.get("data"), Mapping):
+        data = payload["data"]
+
+    data_desc: Optional[str] = None
+    raw_groups: List[Any] = []
+    if data is not None:
+        raw_desc = data.get("description")
+        if isinstance(raw_desc, str) and raw_desc.strip():
+            data_desc = raw_desc.strip()
+        if isinstance(data.get("groups"), list):
+            raw_groups = data["groups"]
+
+    normalized_groups: List[Dict[str, Any]] = []
+    for group in raw_groups:
+        if not isinstance(group, Mapping):
+            continue
+        group_name = str(group.get("name") or "Quota").strip() or "Quota"
+        raw_group_desc = group.get("description")
+        group_desc = raw_group_desc.strip() if isinstance(raw_group_desc, str) and raw_group_desc.strip() else None
+        raw_buckets = group.get("buckets")
+        if not isinstance(raw_buckets, list):
+            raw_buckets = []
+
+        indexed_buckets: List[Tuple[Tuple[int, int], Dict[str, Any]]] = []
+        for idx, bucket in enumerate(raw_buckets):
+            if not isinstance(bucket, Mapping):
+                continue
+            raw_frac = bucket.get("remaining_fraction")
+            if isinstance(raw_frac, bool) or not isinstance(raw_frac, (int, float)):
+                continue
+            frac = max(0.0, min(1.0, float(raw_frac)))
+            remaining_percent = round(frac * 100.0, 1)
+            used_percent = round((1.0 - frac) * 100.0, 1)
+            window = str(bucket.get("window") or "").strip()
+            bucket_name = str(bucket.get("name") or "").strip()
+            bucket_id = str(bucket.get("id") or "").strip() or None
+            raw_b_desc = bucket.get("description")
+            bucket_desc = (
+                raw_b_desc.strip()
+                if isinstance(raw_b_desc, str) and raw_b_desc.strip()
+                else None
+            )
+            reset_time, resets_in = _parse_reset_time(bucket.get("reset_time"), ts)
+
+            indexed_buckets.append(
+                (
+                    _window_sort_key(window, idx),
+                    {
+                        "id": bucket_id,
+                        "name": bucket_name or _window_label(window, ""),
+                        "description": bucket_desc,
+                        "window": window or "other",
+                        "window_label": _window_label(window, bucket_name),
+                        "remaining_fraction": frac,
+                        "remaining_percent": remaining_percent,
+                        "used_percent": used_percent,
+                        "reset_time": reset_time,
+                        "resets_in": resets_in,
+                    },
+                )
+            )
+
+        indexed_buckets.sort(key=lambda item: item[0])
+        normalized_groups.append(
+            {
+                "name": group_name,
+                "description": group_desc,
+                "buckets": [item[1] for item in indexed_buckets],
+            }
+        )
+
+    raw_response = payload.get("response")
+    summary_text = (
+        raw_response.strip()
+        if isinstance(raw_response, str) and raw_response.strip()
+        else None
+    )
+
+    return {
+        "available": True,
+        "source": "agy usage --json",
+        "fetched_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "description": data_desc,
+        "summary_text": summary_text,
+        "groups": normalized_groups,
+        "error": None,
+    }
+
+
+def _extract_json_object(stdout: str) -> Optional[Any]:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+def fetch_quota_usage(
+    agy_bin: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    timeout_seconds: float = 8.0,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Fetch 5-hour and weekly rolling quota via `agy usage --json`."""
+    ts = _utc_now(now)
+    exe = find_agy_executable(agy_bin=agy_bin, env=env)
+    if not exe:
+        return _unavailable_quota("agy executable not found", now=ts)
+
+    try:
+        proc = subprocess.run(
+            [exe, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            env=dict(env) if env is not None else None,
+        )
+    except subprocess.TimeoutExpired:
+        return _unavailable_quota(f"agy usage timed out after {timeout_seconds:g}s", now=ts)
+    except OSError as exc:
+        return _unavailable_quota(f"Failed to execute agy usage: {exc}", now=ts)
+
+    if proc.returncode != 0:
+        combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        return _unavailable_quota(
+            _clean_subprocess_error(combined_err, proc.returncode),
+            now=ts,
+        )
+
+    payload = _extract_json_object(proc.stdout)
+    if payload is None:
+        return _unavailable_quota("agy usage --json returned non-JSON output", now=ts)
+
+    return parse_agy_usage_json(payload, now=ts)
 
 
 def _safe_int(value: Any) -> Optional[int]:
@@ -99,6 +591,164 @@ def _candidate_app_data_dirs(
             seen.add(key)
             out.append(expanded)
     return out
+
+
+def _target_app_data_dirs(
+    app_data_dir: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[Path]:
+    """Return app data roots to scan; explicit app_data_dir scopes exclusively to it."""
+    if app_data_dir:
+        return [Path(app_data_dir).expanduser()]
+    return _candidate_app_data_dirs(app_data_dir=None, env=env)
+
+
+def _unescape_pbtxt_string(raw: str) -> str:
+    """Decode protobuf text-format string escapes (including octal UTF-8 bytes)."""
+    buf = bytearray()
+    i = 0
+    length = len(raw)
+    simple_escapes = {
+        "n": ord("\n"),
+        "r": ord("\r"),
+        "t": ord("\t"),
+        "a": ord("\a"),
+        "b": ord("\b"),
+        "f": ord("\f"),
+        "v": ord("\v"),
+        '"': ord('"'),
+        "'": ord("'"),
+        "\\": ord("\\"),
+    }
+    while i < length:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= length:
+            buf.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt in simple_escapes:
+            buf.append(simple_escapes[nxt])
+            i += 2
+        elif nxt in "01234567":
+            j = i + 1
+            while j < length and j < i + 4 and raw[j] in "01234567":
+                j += 1
+            buf.append(int(raw[i + 1 : j], 8) & 0xFF)
+            i = j
+        elif nxt in ("x", "X") and i + 2 < length:
+            j = i + 2
+            while j < length and j < i + 4 and raw[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > i + 2:
+                buf.append(int(raw[i + 2 : j], 16) & 0xFF)
+                i = j
+            else:
+                buf.extend(nxt.encode("utf-8"))
+                i += 2
+        else:
+            buf.extend(nxt.encode("utf-8"))
+            i += 2
+    return bytes(buf).decode("utf-8", errors="replace")
+
+
+def _read_annotation_title(
+    app_data_dir: Optional[Path],
+    conversation_id: str,
+) -> Optional[str]:
+    if app_data_dir is None:
+        return None
+    try:
+        cid = _validate_conversation_id(conversation_id)
+    except ValueError:
+        return None
+    ann_path = app_data_dir / "annotations" / f"{cid}.pbtxt"
+    try:
+        if not ann_path.is_file():
+            return None
+        text = ann_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = PBTXT_TITLE_RE.search(text)
+    if not match:
+        return None
+    title = _unescape_pbtxt_string(match.group(1)).strip()
+    return title or None
+
+
+def _load_db_conversation_metadata(
+    app_data_dir: Path,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Read conversation titles and parent links from conversation_summaries.db."""
+    db_path = app_data_dir / "conversation_summaries.db"
+    try:
+        if not db_path.is_file():
+            return {}, {}
+        base_uri = db_path.resolve().as_uri()
+    except OSError:
+        return {}, {}
+
+    def _query(uri: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+        titles: Dict[str, str] = {}
+        parents: Dict[str, str] = {}
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            try:
+                rows = con.execute(
+                    "SELECT conversation_id, title, parent_conversation_id "
+                    "FROM conversation_summaries"
+                ).fetchall()
+                for cid, title, parent_id in rows:
+                    if not isinstance(cid, str) or not cid.strip():
+                        continue
+                    key = cid.strip().lower()
+                    if isinstance(title, str) and title.strip():
+                        titles[key] = title.strip()
+                    if isinstance(parent_id, str) and parent_id.strip():
+                        parents[key] = parent_id.strip().lower()
+            except sqlite3.Error:
+                pass
+            try:
+                rows = con.execute(
+                    "SELECT conversation_id, parent_id FROM conversation_parents"
+                ).fetchall()
+                for cid, parent_id in rows:
+                    if (
+                        isinstance(cid, str)
+                        and cid.strip()
+                        and isinstance(parent_id, str)
+                        and parent_id.strip()
+                    ):
+                        parents.setdefault(cid.strip().lower(), parent_id.strip().lower())
+            except sqlite3.Error:
+                pass
+        finally:
+            con.close()
+        return titles, parents
+
+    try:
+        return _query(f"{base_uri}?mode=ro")
+    except sqlite3.OperationalError:
+        try:
+            return _query(f"{base_uri}?mode=ro&immutable=1")
+        except (sqlite3.Error, OSError):
+            return {}, {}
+    except (sqlite3.Error, OSError):
+        return {}, {}
+
+
+def _resolve_conversation_name(
+    app_data_dir: Optional[Path],
+    conversation_id: str,
+    db_titles: Mapping[str, str],
+) -> str:
+    ann_title = _read_annotation_title(app_data_dir, conversation_id)
+    if ann_title:
+        return ann_title
+    db_title = db_titles.get(conversation_id.lower())
+    if db_title:
+        return db_title
+    return "(untitled)"
 
 
 def _derive_conversation_id_and_brain(path: Path) -> Tuple[Optional[str], Optional[Path]]:
@@ -535,22 +1185,42 @@ def discover_subagents(
     return discovered
 
 
-def parse_transcript_file(
+def _parse_steps_usage(
     path: Path,
+    steps: List[Dict[str, Any]],
+    malformed_lines: int,
     conversation_id: Optional[str] = None,
     include_subagents: bool = True,
+    since: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Parse a single transcript.jsonl file and aggregate model token usage."""
-    steps, malformed_lines = _read_jsonl_steps(path)
+    since_utc = _utc_now(since) if since is not None else None
     buckets: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     latest_context_tokens = 0
     latest_model: Optional[str] = None
+    last_activity_dt: Optional[datetime] = None
+    fallback_mtime_dt: Optional[datetime] = None
+    fallback_mtime_loaded = False
 
     for step in steps:
         rec = _extract_usage_record(step)
         if rec is None:
             continue
+        step_dt = _parse_iso_timestamp(rec["created_at"])
+        if step_dt is None and since_utc is not None:
+            if not fallback_mtime_loaded:
+                fallback_mtime_loaded = True
+                try:
+                    fallback_mtime_dt = datetime.fromtimestamp(
+                        path.stat().st_mtime, tz=timezone.utc
+                    )
+                except OSError:
+                    fallback_mtime_dt = None
+            step_dt = fallback_mtime_dt
+        if since_utc is not None and step_dt is not None and step_dt < since_utc:
+            continue
+        if step_dt is not None and (last_activity_dt is None or step_dt > last_activity_dt):
+            last_activity_dt = step_dt
         model = rec["model"]
         if model not in buckets:
             buckets[model] = _new_model_bucket(model, rec["created_at"])
@@ -573,10 +1243,29 @@ def parse_transcript_file(
         "malformed_lines": malformed_lines,
         "latest_context_tokens": latest_context_tokens,
         "latest_model": latest_model,
+        "last_activity": _format_utc_iso(last_activity_dt) if last_activity_dt else None,
         "models": models,
         "totals": totals,
         "subagent_refs": subagent_refs,
     }
+
+
+def parse_transcript_file(
+    path: Path,
+    conversation_id: Optional[str] = None,
+    include_subagents: bool = True,
+    since: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Parse a single transcript.jsonl file and aggregate model token usage."""
+    steps, malformed_lines = _read_jsonl_steps(path)
+    return _parse_steps_usage(
+        path=path,
+        steps=steps,
+        malformed_lines=malformed_lines,
+        conversation_id=conversation_id,
+        include_subagents=include_subagents,
+        since=since,
+    )
 
 
 def _resolve_subagent_transcript(brain_dir: Optional[Path], sub_cid: str) -> Path:
@@ -597,12 +1286,26 @@ def _analyze_recursive(
     include_subagents: bool,
     visited: Set[str],
     depth: int = 0,
+    since: Optional[datetime] = None,
+    step_cache: Optional[Dict[Path, Tuple[List[Dict[str, Any]], int]]] = None,
 ) -> Dict[str, Any]:
-    parsed = parse_transcript_file(
-        tx_path,
-        conversation_id=conversation_id,
-        include_subagents=include_subagents,
-    )
+    if step_cache is not None and tx_path in step_cache:
+        steps, malformed_lines = step_cache[tx_path]
+        parsed = _parse_steps_usage(
+            tx_path,
+            steps,
+            malformed_lines,
+            conversation_id=conversation_id,
+            include_subagents=include_subagents,
+            since=since,
+        )
+    else:
+        parsed = parse_transcript_file(
+            tx_path,
+            conversation_id=conversation_id,
+            include_subagents=include_subagents,
+            since=since,
+        )
 
     subagents: List[Dict[str, Any]] = []
     unreadable_subagents: List[Dict[str, Any]] = []
@@ -635,6 +1338,8 @@ def _analyze_recursive(
                     include_subagents=True,
                     visited=visited,
                     depth=depth + 1,
+                    since=since,
+                    step_cache=step_cache,
                 )
             except (OSError, ValueError) as exc:
                 unreadable_subagents.append(
@@ -646,24 +1351,33 @@ def _analyze_recursive(
                 )
                 continue
 
-            subagents.append(
-                {
-                    "conversation_id": sub_cid,
-                    "role": role,
-                    "depth": depth + 1,
-                    "transcript_path": sub_data["transcript_path"],
-                    "models": sub_data["models"],
-                    "totals": sub_data["totals"],
-                    "latest_context_tokens": sub_data["latest_context_tokens"],
-                    "latest_model": sub_data["latest_model"],
-                }
-            )
+            if since is None or sub_data["totals"]["calls"] > 0:
+                subagents.append(
+                    {
+                        "conversation_id": sub_cid,
+                        "role": role,
+                        "depth": depth + 1,
+                        "transcript_path": sub_data["transcript_path"],
+                        "models": sub_data["models"],
+                        "totals": sub_data["totals"],
+                        "latest_context_tokens": sub_data["latest_context_tokens"],
+                        "latest_model": sub_data["latest_model"],
+                        "last_activity": sub_data.get("last_activity"),
+                    }
+                )
             subagents.extend(sub_data["subagents"])
             unreadable_subagents.extend(sub_data["unreadable_subagents"])
+
+    max_activity_dt = _parse_iso_timestamp(parsed.get("last_activity"))
+    for sub in subagents:
+        sub_dt = _parse_iso_timestamp(sub.get("last_activity"))
+        if sub_dt is not None and (max_activity_dt is None or sub_dt > max_activity_dt):
+            max_activity_dt = sub_dt
 
     parsed.pop("subagent_refs", None)
     parsed["subagents"] = subagents
     parsed["unreadable_subagents"] = unreadable_subagents
+    parsed["last_activity"] = _format_utc_iso(max_activity_dt) if max_activity_dt else None
     return parsed
 
 
@@ -672,9 +1386,12 @@ def analyze_conversation(
     conversation_id: Optional[str] = None,
     app_data_dir: Optional[str] = None,
     include_subagents: bool = True,
+    include_quota: bool = False,
+    quota_data: Optional[Dict[str, Any]] = None,
+    agy_bin: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve and analyze an Antigravity conversation (and optional subagents)."""
+    """Resolve and analyze an Antigravity conversation (and optional subagents/quota)."""
     tx_path, resolved_cid, brain_dir, resolved_by = resolve_transcript_path(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
@@ -700,6 +1417,13 @@ def analyze_conversation(
         _aggregate_models([s["models"] for s in main["subagents"]])[0]
     )
 
+    if quota_data is not None:
+        resolved_quota: Optional[Dict[str, Any]] = quota_data
+    elif include_quota:
+        resolved_quota = fetch_quota_usage(agy_bin=agy_bin, env=env)
+    else:
+        resolved_quota = None
+
     return {
         "conversation_id": resolved_cid,
         "transcript_path": str(tx_path),
@@ -715,6 +1439,233 @@ def analyze_conversation(
         "unreadable_subagents": main["unreadable_subagents"],
         "combined_models": combined_models,
         "combined_totals": combined_totals,
+        "quota": resolved_quota,
+    }
+
+
+def _is_ancestor(
+    candidate_ancestor: str,
+    node: str,
+    parent_map: Mapping[str, str],
+) -> bool:
+    current = parent_map.get(node)
+    seen: Set[str] = {node}
+    while current and current not in seen:
+        if current == candidate_ancestor:
+            return True
+        seen.add(current)
+        current = parent_map.get(current)
+    return False
+
+
+def analyze_all_conversations(
+    window_spec: Optional[str] = None,
+    app_data_dir: Optional[str] = None,
+    include_subagents: bool = True,
+    include_quota: bool = True,
+    quota_data: Optional[Dict[str, Any]] = None,
+    agy_bin: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Analyze all conversations with model calls inside the specified time window."""
+    # Validate window specification before invoking external `agy usage --json`.
+    parse_time_window_spec(window_spec)
+
+    if quota_data is not None:
+        resolved_quota: Optional[Dict[str, Any]] = quota_data
+    elif include_quota:
+        resolved_quota = fetch_quota_usage(agy_bin=agy_bin, env=env, now=now)
+    else:
+        resolved_quota = None
+
+    window_info, since_dt, _ = resolve_time_window(
+        window_spec,
+        quota_data=resolved_quota,
+        now=now,
+        no_quota=(not include_quota and quota_data is None),
+    )
+
+    app_dirs = _target_app_data_dirs(app_data_dir=app_data_dir, env=env)
+    discovered_by_key: Dict[str, Dict[str, Any]] = {}
+    db_titles_by_root: Dict[Path, Dict[str, str]] = {}
+    all_db_parents: Dict[str, str] = {}
+
+    for root in app_dirs:
+        if not root.is_dir():
+            continue
+        titles, parents = _load_db_conversation_metadata(root)
+        db_titles_by_root[root] = titles
+        for child_key, parent_key in parents.items():
+            if child_key != parent_key:
+                all_db_parents.setdefault(child_key, parent_key)
+
+        brain_dir = root / "brain"
+        if not brain_dir.is_dir():
+            continue
+        try:
+            entries = list(brain_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            cid = entry.name
+            cid_key = cid.lower()
+            if cid_key in discovered_by_key:
+                continue
+            candidate = entry / TRANSCRIPT_SUBPATH
+            try:
+                if not candidate.is_file():
+                    continue
+                stat_res = candidate.stat()
+                resolved_tx = candidate.resolve()
+            except OSError:
+                continue
+            discovered_by_key[cid_key] = {
+                "key": cid_key,
+                "cid": cid,
+                "tx_path": resolved_tx,
+                "brain_dir": brain_dir.resolve(),
+                "app_dir": root,
+                "mtime": stat_res.st_mtime,
+            }
+
+    use_mtime_prefilter = now is None
+    mtime_cutoff = since_dt.timestamp() - 60.0
+
+    recent_parents: Set[str] = set()
+    if use_mtime_prefilter:
+        for cid_key, meta in discovered_by_key.items():
+            if meta["mtime"] >= mtime_cutoff:
+                parent_key = all_db_parents.get(cid_key)
+                seen_anc: Set[str] = {cid_key}
+                while parent_key and parent_key not in seen_anc:
+                    recent_parents.add(parent_key)
+                    seen_anc.add(parent_key)
+                    parent_key = all_db_parents.get(parent_key)
+
+    active_candidates: List[Dict[str, Any]] = [
+        meta
+        for cid_key, meta in discovered_by_key.items()
+        if (not use_mtime_prefilter) or meta["mtime"] >= mtime_cutoff or cid_key in recent_parents
+    ]
+
+    # Build cycle-safe parent map: DB parent pointers first (authoritative), then transcript edges.
+    parent_of: Dict[str, str] = {}
+    for child_key, parent_key in all_db_parents.items():
+        if (
+            child_key in discovered_by_key
+            and parent_key in discovered_by_key
+            and child_key != parent_key
+            and not _is_ancestor(child_key, parent_key, parent_of)
+        ):
+            parent_of[child_key] = parent_key
+
+    step_cache: Dict[Path, Tuple[List[Dict[str, Any]], int]] = {}
+    for meta in active_candidates:
+        try:
+            steps, malformed = _read_jsonl_steps(meta["tx_path"])
+        except OSError:
+            continue
+        step_cache[meta["tx_path"]] = (steps, malformed)
+        refs = discover_subagents(
+            meta["tx_path"], steps, current_conversation_id=meta["cid"]
+        )
+        parent_key = meta["key"]
+        for ref in refs:
+            sub_cid = ref.get("conversation_id")
+            if not sub_cid:
+                continue
+            sub_key = sub_cid.lower()
+            if (
+                sub_key == parent_key
+                or sub_key not in discovered_by_key
+                or sub_key in parent_of
+                or _is_ancestor(sub_key, parent_key, parent_of)
+            ):
+                continue
+            parent_of[sub_key] = parent_key
+
+    child_ids: Set[str] = set(parent_of.keys())
+    top_level_candidates = [
+        meta for meta in active_candidates if meta["key"] not in child_ids
+    ]
+
+    matched: List[Tuple[str, float, str, Dict[str, Any]]] = []
+    for meta in top_level_candidates:
+        cid = meta["cid"]
+        cid_key = meta["key"]
+        tx_path = meta["tx_path"]
+        brain_dir = meta["brain_dir"]
+        app_dir = meta["app_dir"]
+        try:
+            main = _analyze_recursive(
+                tx_path=tx_path,
+                conversation_id=cid,
+                brain_dir=brain_dir,
+                include_subagents=include_subagents,
+                visited={cid_key},
+                depth=0,
+                since=since_dt,
+                step_cache=step_cache,
+            )
+        except OSError:
+            continue
+
+        all_model_lists = [main["models"]] + [s["models"] for s in main["subagents"]]
+        conv_combined_models, conv_combined_totals = _aggregate_models(all_model_lists)
+        if conv_combined_totals["calls"] <= 0:
+            continue
+
+        conv_sub_totals = _totals_from_models(
+            _aggregate_models([s["models"] for s in main["subagents"]])[0]
+        )
+        conv_name = _resolve_conversation_name(
+            app_dir, cid, db_titles_by_root.get(app_dir, {})
+        )
+        last_activity = main.get("last_activity") or _format_utc_iso(
+            datetime.fromtimestamp(meta["mtime"], tz=timezone.utc)
+        )
+
+        conv_report: Dict[str, Any] = {
+            "conversation_id": cid,
+            "conversation_name": conv_name,
+            "last_activity": last_activity,
+            "transcript_path": str(tx_path),
+            "resolved_by": "all_scan",
+            "include_subagents": include_subagents,
+            "malformed_lines": main["malformed_lines"],
+            "latest_context_tokens": main["latest_context_tokens"],
+            "latest_model": main["latest_model"],
+            "models": main["models"],
+            "totals": main["totals"],
+            "subagents": main["subagents"],
+            "subagent_totals": conv_sub_totals,
+            "unreadable_subagents": main["unreadable_subagents"],
+            "combined_models": conv_combined_models,
+            "combined_totals": conv_combined_totals,
+            "quota": None,
+        }
+        matched.append((last_activity, meta["mtime"], cid, conv_report))
+
+    matched.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    conversations = [item[3] for item in matched]
+
+    combined_models, combined_totals = _aggregate_models(
+        [c["combined_models"] for c in conversations]
+    )
+
+    return {
+        "mode": "all",
+        "window": window_info,
+        "app_data_dirs": [str(d) for d in app_dirs if d.is_dir()],
+        "include_subagents": include_subagents,
+        "conversation_count": len(conversations),
+        "conversations": conversations,
+        "combined_models": combined_models,
+        "combined_totals": combined_totals,
+        "quota": resolved_quota,
     }
 
 
@@ -726,6 +1677,13 @@ def format_compact_tokens(n: int) -> str:
     if abs_n >= 1_000:
         return f"{n / 1_000:.1f}k"
     return str(n)
+
+
+def _progress_bar(percent: float, width: int = 12) -> str:
+    """Render a fixed-width Unicode progress bar for a percentage in [0, 100]."""
+    clamped = max(0.0, min(100.0, float(percent)))
+    filled = int(round((clamped / 100.0) * width))
+    return ("█" * filled) + ("░" * (width - filled))
 
 
 def _model_table_rows(
@@ -774,6 +1732,299 @@ def _model_table_rows(
     return headers, rows
 
 
+def _append_markdown_model_table(
+    lines: List[str],
+    models: List[Dict[str, Any]],
+    totals: Dict[str, Any],
+    empty_message: str = "_No model usage steps recorded yet._",
+) -> None:
+    if not models:
+        lines.append(empty_message)
+        return
+    show_cache_write = totals.get("cache_creation_tokens", 0) > 0
+    show_thinking = totals.get("thinking_tokens", 0) > 0
+    headers, rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
+    aligns = ["---"] + ["---:"] * (len(headers) - 1)
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join(aligns) + " |")
+    for idx, row in enumerate(rows):
+        is_total = idx == len(rows) - 1
+        if is_total:
+            formatted = [f"**{cell}**" for cell in row]
+        else:
+            formatted = [f"`{row[0]}`"] + row[1:]
+        lines.append("| " + " | ".join(formatted) + " |")
+    if show_thinking:
+        lines.append("")
+        lines.append(
+            "_* Thinking tokens are shown for reference and are not double-counted in Total Tokens._"
+        )
+
+
+def _append_markdown_subagents(
+    lines: List[str],
+    main_totals: Mapping[str, Any],
+    subagents: List[Dict[str, Any]],
+    sub_totals: Mapping[str, Any],
+    unreadable: List[Dict[str, Any]],
+    heading_prefix: str = "####",
+) -> None:
+    if subagents:
+        lines.extend(
+            [
+                "",
+                f"{heading_prefix} Main vs. Subagents",
+                "",
+                f"- **Main conversation**: {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls)",
+                f"- **Subagents ({len(subagents)})**: {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls)",
+                "",
+                "| Subagent ID | Role | Models | Calls | Total Tokens |",
+                "| --- | --- | --- | ---: | ---: |",
+            ]
+        )
+        for sub in subagents:
+            sub_models = ", ".join(f"`{m['model']}`" for m in sub["models"]) or "none"
+            role = sub.get("role") or "-"
+            lines.append(
+                f"| `{sub['conversation_id']}` | {role} | {sub_models} | "
+                f"{sub['totals']['calls']:,} | {sub['totals']['total_tokens']:,} |"
+            )
+
+    if unreadable:
+        lines.extend(["", f"{heading_prefix} Inaccessible Subagents", ""])
+        for entry in unreadable:
+            role_part = f" ({entry['role']})" if entry.get("role") else ""
+            lines.append(
+                f"- `{entry['conversation_id']}`{role_part}: {entry.get('error', 'unreadable')}"
+            )
+
+
+def _append_markdown_quota(
+    lines: List[str],
+    quota: Optional[Mapping[str, Any]],
+    heading: str = "#### Rolling Quota Remaining",
+) -> None:
+    if quota is None:
+        return
+    lines.extend(["", heading, ""])
+    groups = quota.get("groups") or []
+    if quota.get("available") and groups:
+        lines.append("| Model Group | Window | Remaining | Resets In | Reset Time (UTC) |")
+        lines.append("| --- | --- | ---: | ---: | --- |")
+        has_bucket = False
+        for group in groups:
+            gname = group.get("name") or "Quota"
+            for bucket in group.get("buckets") or []:
+                has_bucket = True
+                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                pct = f"{float(bucket.get('remaining_percent', 0.0)):.1f}%"
+                resets_in = bucket.get("resets_in") or "-"
+                reset_time = bucket.get("reset_time") or "-"
+                lines.append(
+                    f"| {gname} | {wlabel} | {pct} | {resets_in} | `{reset_time}` |"
+                    if reset_time != "-"
+                    else f"| {gname} | {wlabel} | {pct} | {resets_in} | - |"
+                )
+        if not has_bucket and quota.get("summary_text"):
+            lines.append(f"> {quota['summary_text']}")
+    elif quota.get("available") and quota.get("summary_text"):
+        lines.append("```text")
+        lines.append(quota["summary_text"])
+        lines.append("```")
+    else:
+        err = quota.get("error") or "unavailable"
+        lines.append(f"_Quota unavailable: {err}_")
+
+
+def _append_artifact_quota(
+    lines: List[str],
+    quota: Optional[Mapping[str, Any]],
+) -> None:
+    if quota is None:
+        return
+    lines.extend(["", "## Rolling Quota Remaining", ""])
+    groups = quota.get("groups") or []
+    if quota.get("available") and groups:
+        lines.append("| Model Group | Window | Remaining | Bar | Resets In | Reset Time (UTC) |")
+        lines.append("| --- | --- | ---: | :---: | ---: | --- |")
+        has_bucket = False
+        for group in groups:
+            gname = group.get("name") or "Quota"
+            for bucket in group.get("buckets") or []:
+                has_bucket = True
+                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                pct_val = float(bucket.get("remaining_percent", 0.0))
+                pct_str = f"{pct_val:.1f}%"
+                bar = f"`{_progress_bar(pct_val)}`"
+                resets_in = bucket.get("resets_in") or "-"
+                reset_time = bucket.get("reset_time") or "-"
+                reset_cell = f"`{reset_time}`" if reset_time != "-" else "-"
+                lines.append(
+                    f"| {gname} | {wlabel} | {pct_str} | {bar} | {resets_in} | {reset_cell} |"
+                )
+        if not has_bucket and quota.get("summary_text"):
+            lines.extend(["```text", quota["summary_text"], "```"])
+    elif quota.get("available") and quota.get("summary_text"):
+        lines.extend(["```text", quota["summary_text"], "```"])
+    else:
+        err = quota.get("error") or "unavailable"
+        lines.append(f"_Quota unavailable: {err}_")
+
+
+def _format_low_quota_warnings(quota: Optional[Mapping[str, Any]]) -> List[str]:
+    low_buckets: List[str] = []
+    if quota is None or not quota.get("available"):
+        return low_buckets
+    for group in quota.get("groups") or []:
+        gname = group.get("name") or "Quota"
+        for bucket in group.get("buckets") or []:
+            pct = float(bucket.get("remaining_percent", 0.0))
+            if pct < 20.0:
+                wlabel = bucket.get("window_label") or bucket.get("name") or "Quota"
+                resets_in = bucket.get("resets_in") or "unknown"
+                low_buckets.append(f"{gname} ({wlabel}: {pct:.1f}%, resets in {resets_in})")
+    return low_buckets
+
+
+def _format_window_reset_suffix(window: Mapping[str, Any], markdown: bool = True) -> str:
+    bucket_groups = window.get("bucket_groups") or []
+    distinct_resets: List[Tuple[str, str]] = []
+    seen_resets: Set[str] = set()
+    for bg in bucket_groups:
+        rt = bg.get("reset_time")
+        if isinstance(rt, str) and rt and rt not in seen_resets:
+            seen_resets.add(rt)
+            distinct_resets.append((str(bg.get("group") or "Quota"), rt))
+    if len(distinct_resets) > 1:
+        if markdown:
+            parts = [f"{g}: `{rt}`" for g, rt in distinct_resets]
+        else:
+            parts = [f"{g}: {rt}" for g, rt in distinct_resets]
+        return f" (resets: {', '.join(parts)})"
+    reset_time = window.get("reset_time")
+    if isinstance(reset_time, str) and reset_time:
+        return f" (resets `{reset_time}`)" if markdown else f" (resets {reset_time})"
+    return ""
+
+
+def _append_text_model_table(
+    lines: List[str],
+    models: List[Dict[str, Any]],
+    totals: Dict[str, Any],
+    empty_message: str = "No model usage steps recorded yet.",
+) -> None:
+    if not models:
+        lines.append(empty_message)
+        return
+    show_cache_write = totals.get("cache_creation_tokens", 0) > 0
+    show_thinking = totals.get("thinking_tokens", 0) > 0
+    headers, rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows))
+        for i in range(len(headers))
+    ]
+
+    def _fmt_row(cells: List[str]) -> str:
+        parts = [cells[0].ljust(widths[0])]
+        for i in range(1, len(cells)):
+            parts.append(cells[i].rjust(widths[i]))
+        return "  ".join(parts)
+
+    lines.append(_fmt_row(headers))
+    lines.append("  ".join("-" * w for w in widths))
+    for idx, row in enumerate(rows):
+        if idx == len(rows) - 1:
+            lines.append("  ".join("-" * w for w in widths))
+        lines.append(_fmt_row(row))
+    if show_thinking:
+        lines.append("")
+        lines.append("* Thinking tokens are shown for reference only (not added to Total Tokens).")
+
+
+def _append_text_subagents(
+    lines: List[str],
+    main_totals: Mapping[str, Any],
+    subagents: List[Dict[str, Any]],
+    sub_totals: Mapping[str, Any],
+    unreadable: List[Dict[str, Any]],
+) -> None:
+    if subagents:
+        lines.extend(
+            [
+                "",
+                f"Main conversation : {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls)",
+                f"Subagents ({len(subagents)})     : {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls)",
+            ]
+        )
+        for sub in subagents:
+            sub_models = ", ".join(m["model"] for m in sub["models"]) or "none"
+            role = f" [{sub['role']}]" if sub.get("role") else ""
+            lines.append(
+                f"  - {sub['conversation_id']}{role}: "
+                f"{sub['totals']['total_tokens']:,} tokens ({sub_models})"
+            )
+
+    if unreadable:
+        lines.append("")
+        lines.append("Inaccessible subagents:")
+        for entry in unreadable:
+            role = f" [{entry['role']}]" if entry.get("role") else ""
+            lines.append(
+                f"  - {entry['conversation_id']}{role}: {entry.get('error', 'unreadable')}"
+            )
+
+
+def _append_text_quota(
+    lines: List[str],
+    quota: Optional[Mapping[str, Any]],
+) -> None:
+    if quota is None:
+        return
+    lines.extend(["", "Rolling Quota Remaining"])
+    groups = quota.get("groups") or []
+    if quota.get("available") and groups:
+        q_headers = ["Model Group", "Window", "Remaining", "Resets In", "Reset Time (UTC)"]
+        q_rows: List[List[str]] = []
+        for group in groups:
+            gname = group.get("name") or "Quota"
+            for bucket in group.get("buckets") or []:
+                q_rows.append(
+                    [
+                        gname,
+                        bucket.get("window_label") or bucket.get("name") or "Quota",
+                        f"{float(bucket.get('remaining_percent', 0.0)):.1f}%",
+                        bucket.get("resets_in") or "-",
+                        bucket.get("reset_time") or "-",
+                    ]
+                )
+        if q_rows:
+            q_widths = [
+                max(len(q_headers[i]), *(len(r[i]) for r in q_rows))
+                for i in range(len(q_headers))
+            ]
+
+            def _fmt_q_row(cells: List[str]) -> str:
+                parts = [
+                    cells[0].ljust(q_widths[0]),
+                    cells[1].ljust(q_widths[1]),
+                    cells[2].rjust(q_widths[2]),
+                    cells[3].rjust(q_widths[3]),
+                    cells[4].ljust(q_widths[4]),
+                ]
+                return "  ".join(parts)
+
+            lines.append(_fmt_q_row(q_headers))
+            lines.append("  ".join("-" * w for w in q_widths))
+            for row in q_rows:
+                lines.append(_fmt_q_row(row))
+        elif quota.get("summary_text"):
+            lines.append(quota["summary_text"])
+    elif quota.get("available") and quota.get("summary_text"):
+        lines.append(quota["summary_text"])
+    else:
+        lines.append(f"Quota unavailable: {quota.get('error') or 'unavailable'}")
+
+
 def format_markdown(report: Mapping[str, Any]) -> str:
     """Render a conversation token usage report as Markdown."""
     conv_id = report.get("conversation_id") or "unknown"
@@ -811,63 +2062,304 @@ def format_markdown(report: Mapping[str, Any]) -> str:
         ]
     )
 
-    if not models:
-        lines.append("_No model usage steps recorded yet._")
-    else:
-        show_cache_write = totals.get("cache_creation_tokens", 0) > 0
-        show_thinking = totals.get("thinking_tokens", 0) > 0
-        headers, rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
-        aligns = ["---"] + ["---:"] * (len(headers) - 1)
-        lines.append("| " + " | ".join(headers) + " |")
-        lines.append("| " + " | ".join(aligns) + " |")
-        for idx, row in enumerate(rows):
-            is_total = idx == len(rows) - 1
-            if is_total:
-                formatted = [f"**{cell}**" for cell in row]
-            else:
-                formatted = [f"`{row[0]}`"] + row[1:]
-            lines.append("| " + " | ".join(formatted) + " |")
-        if show_thinking:
-            lines.append("")
-            lines.append(
-                "_* Thinking tokens are shown for reference and are not double-counted in Total Tokens._"
-            )
-
-    if subagents:
-        sub_totals = report.get("subagent_totals") or _totals_from_models([])
-        lines.extend(
-            [
-                "",
-                "#### Main vs. Subagents",
-                "",
-                f"- **Main conversation**: {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls)",
-                f"- **Subagents ({len(subagents)})**: {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls)",
-                "",
-                "| Subagent ID | Role | Models | Calls | Total Tokens |",
-                "| --- | --- | --- | ---: | ---: |",
-            ]
-        )
-        for sub in subagents:
-            sub_models = ", ".join(f"`{m['model']}`" for m in sub["models"]) or "none"
-            role = sub.get("role") or "-"
-            lines.append(
-                f"| `{sub['conversation_id']}` | {role} | {sub_models} | "
-                f"{sub['totals']['calls']:,} | {sub['totals']['total_tokens']:,} |"
-            )
-
-    if unreadable:
-        lines.extend(["", "#### Inaccessible Subagents", ""])
-        for entry in unreadable:
-            role_part = f" ({entry['role']})" if entry.get("role") else ""
-            lines.append(
-                f"- `{entry['conversation_id']}`{role_part}: {entry.get('error', 'unreadable')}"
-            )
+    _append_markdown_model_table(lines, models, totals)
+    _append_markdown_subagents(
+        lines,
+        main_totals=main_totals,
+        subagents=subagents,
+        sub_totals=report.get("subagent_totals") or _totals_from_models([]),
+        unreadable=unreadable,
+        heading_prefix="####",
+    )
+    _append_markdown_quota(lines, report.get("quota"))
 
     lines.extend(
         [
             "",
             "_Note: Counts reflect completed steps recorded in `transcript.jsonl`; "
             "the currently in-flight assistant response is recorded after the turn completes._",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_all_markdown(report: Mapping[str, Any]) -> str:
+    """Render a multi-conversation windowed token usage report as Markdown."""
+    window = report.get("window") or {}
+    label = window.get("label") or "Selected Window"
+    conversations = report.get("conversations") or []
+    combined_models = report.get("combined_models") or []
+    combined_totals = report.get("combined_totals") or _totals_from_models([])
+    model_names = [m["model"] for m in combined_models]
+    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+
+    reset_suffix = _format_window_reset_suffix(window, markdown=True)
+    lines: List[str] = [
+        f"## Token Usage Summary ({label})",
+        "",
+        f"- **Window**: `{window.get('since', '-')}` to `{window.get('until', '-')}`{reset_suffix}",
+    ]
+    if window.get("fallback_reason"):
+        lines.append(f"- **Window Note**: {window['fallback_reason']}")
+    lines.extend(
+        [
+            f"- **Conversations Matched**: {report.get('conversation_count', len(conversations))}",
+            f"- **Grand Total Tokens**: **{combined_totals['total_tokens']:,}**",
+            f"- **Models Consumed**: {models_label}",
+            f"- **Total Model Calls**: {combined_totals['calls']:,}",
+            "",
+        ]
+    )
+
+    _append_markdown_model_table(
+        lines,
+        combined_models,
+        combined_totals,
+        empty_message="_No conversations with model usage found in this time window._",
+    )
+
+    for conv in conversations:
+        conv_id = conv.get("conversation_id") or "unknown"
+        conv_name = conv.get("conversation_name") or "(untitled)"
+        conv_models = conv.get("combined_models") or conv.get("models") or []
+        conv_totals = conv.get("combined_totals") or conv.get("totals") or _totals_from_models([])
+        conv_main_totals = conv.get("totals") or _totals_from_models([])
+        conv_model_names = [m["model"] for m in conv_models]
+        conv_models_label = (
+            ", ".join(f"`{name}`" for name in conv_model_names)
+            if conv_model_names
+            else "none recorded"
+        )
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                f"### {conv_name} (`{conv_id}`)",
+                "",
+                f"- **Conversation Name**: {conv_name}",
+                f"- **Conversation ID**: `{conv_id}`",
+                f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
+                f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
+                f"- **Models Consumed**: {conv_models_label}",
+                f"- **Total Model Calls**: {conv_totals['calls']:,}",
+                f"- **Latest Context Window (Main)**: {conv.get('latest_context_tokens', 0):,} tokens"
+                + (
+                    f" (`{conv['latest_model']}`)"
+                    if conv.get("latest_model")
+                    else ""
+                ),
+                "",
+            ]
+        )
+        _append_markdown_model_table(lines, conv_models, conv_totals)
+        _append_markdown_subagents(
+            lines,
+            main_totals=conv_main_totals,
+            subagents=conv.get("subagents") or [],
+            sub_totals=conv.get("subagent_totals") or _totals_from_models([]),
+            unreadable=conv.get("unreadable_subagents") or [],
+            heading_prefix="####",
+        )
+
+    _append_markdown_quota(lines, report.get("quota"))
+    lines.extend(
+        [
+            "",
+            "_Note: Counts reflect completed steps recorded in `transcript.jsonl` "
+            "within the selected time window; any currently in-flight assistant response "
+            "is recorded after the turn completes._",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_artifact(report: Mapping[str, Any]) -> str:
+    """Render a rich GitHub Flavored Markdown dashboard for the Artifacts side pane."""
+    conv_id = report.get("conversation_id") or "unknown"
+    resolved_by = report.get("resolved_by")
+    models = report.get("combined_models") or report.get("models") or []
+    totals = report.get("combined_totals") or report.get("totals") or _totals_from_models([])
+    main_totals = report.get("totals") or _totals_from_models([])
+    subagents = report.get("subagents") or []
+    unreadable = report.get("unreadable_subagents") or []
+    quota = report.get("quota")
+
+    model_names = [m["model"] for m in models]
+    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    latest_ctx = f"{report.get('latest_context_tokens', 0):,} tokens"
+    if report.get("latest_model"):
+        latest_ctx += f" (`{report['latest_model']}`)"
+
+    compact_breakdown = (
+        f"in {format_compact_tokens(totals['input_tokens'])}"
+        f" · cache {format_compact_tokens(totals['cache_read_tokens'])}"
+        f" · out {format_compact_tokens(totals['output_tokens'])}"
+    )
+
+    lines: List[str] = [
+        "# Token Usage & Quota",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| **Conversation ID** | `{conv_id}` |",
+        f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
+        f"| **Models Consumed** | {models_label} |",
+        f"| **Total Model Calls** | {totals['calls']:,} |",
+        f"| **Latest Context Window** | {latest_ctx} |",
+    ]
+    if quota and quota.get("fetched_at"):
+        lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
+    if resolved_by == "most_recent":
+        lines.append(
+            "| **Resolution Note** | Fell back to the most recently modified transcript |"
+        )
+
+    low_buckets = _format_low_quota_warnings(quota)
+    if low_buckets:
+        lines.extend(
+            [
+                "",
+                "> [!WARNING]",
+                f"> Low rolling quota remaining: {'; '.join(low_buckets)}.",
+            ]
+        )
+
+    _append_artifact_quota(lines, quota)
+
+    lines.extend(["", "## Models Consumed", ""])
+    _append_markdown_model_table(lines, models, totals)
+    _append_markdown_subagents(
+        lines,
+        main_totals=main_totals,
+        subagents=subagents,
+        sub_totals=report.get("subagent_totals") or _totals_from_models([]),
+        unreadable=unreadable,
+        heading_prefix="##",
+    )
+
+    lines.extend(
+        [
+            "",
+            "> [!NOTE]",
+            "> Counts reflect completed steps recorded in `transcript.jsonl`; "
+            "the currently in-flight assistant response is recorded after the turn completes. "
+            "Run `/token-usage` again to refresh this artifact.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_all_artifact(report: Mapping[str, Any]) -> str:
+    """Render a rich GitHub Flavored Markdown dashboard for multi-conversation usage."""
+    window = report.get("window") or {}
+    label = window.get("label") or "Selected Window"
+    conversations = report.get("conversations") or []
+    combined_models = report.get("combined_models") or []
+    combined_totals = report.get("combined_totals") or _totals_from_models([])
+    quota = report.get("quota")
+
+    model_names = [m["model"] for m in combined_models]
+    models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
+    compact_breakdown = (
+        f"in {format_compact_tokens(combined_totals['input_tokens'])}"
+        f" · cache {format_compact_tokens(combined_totals['cache_read_tokens'])}"
+        f" · out {format_compact_tokens(combined_totals['output_tokens'])}"
+    )
+    reset_suffix = _format_window_reset_suffix(window, markdown=True)
+
+    lines: List[str] = [
+        f"# Token Usage & Quota ({label})",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| **Window** | `{window.get('since', '-')}` to `{window.get('until', '-')}`{reset_suffix} |",
+    ]
+    if window.get("fallback_reason"):
+        lines.append(f"| **Window Note** | {window['fallback_reason']} |")
+    lines.extend(
+        [
+            f"| **Conversations Matched** | {report.get('conversation_count', len(conversations))} |",
+            f"| **Grand Total Tokens** | **{combined_totals['total_tokens']:,}** ({compact_breakdown}) |",
+            f"| **Models Consumed** | {models_label} |",
+            f"| **Total Model Calls** | {combined_totals['calls']:,} |",
+        ]
+    )
+    if quota and quota.get("fetched_at"):
+        lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
+
+    low_buckets = _format_low_quota_warnings(quota)
+    if low_buckets:
+        lines.extend(
+            [
+                "",
+                "> [!WARNING]",
+                f"> Low rolling quota remaining: {'; '.join(low_buckets)}.",
+            ]
+        )
+
+    _append_artifact_quota(lines, quota)
+
+    lines.extend(["", "## Combined Models Consumed", ""])
+    _append_markdown_model_table(
+        lines,
+        combined_models,
+        combined_totals,
+        empty_message="_No conversations with model usage found in this time window._",
+    )
+
+    lines.extend(["", "## Conversations", ""])
+    if not conversations:
+        lines.append("_No conversations with model usage found in this time window._")
+    else:
+        for conv in conversations:
+            conv_id = conv.get("conversation_id") or "unknown"
+            conv_name = conv.get("conversation_name") or "(untitled)"
+            conv_models = conv.get("combined_models") or conv.get("models") or []
+            conv_totals = conv.get("combined_totals") or conv.get("totals") or _totals_from_models([])
+            conv_main_totals = conv.get("totals") or _totals_from_models([])
+            conv_model_names = [m["model"] for m in conv_models]
+            conv_models_label = (
+                ", ".join(f"`{name}`" for name in conv_model_names)
+                if conv_model_names
+                else "none recorded"
+            )
+            lines.extend(
+                [
+                    f"### {conv_name} (`{conv_id}`)",
+                    "",
+                    f"- **Conversation Name**: {conv_name}",
+                    f"- **Conversation ID**: `{conv_id}`",
+                    f"- **Last Activity**: `{conv.get('last_activity') or '-'}`",
+                    f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
+                    f"- **Models Consumed**: {conv_models_label}",
+                    f"- **Total Model Calls**: {conv_totals['calls']:,}",
+                    f"- **Latest Context Window (Main)**: {conv.get('latest_context_tokens', 0):,} tokens"
+                    + (
+                        f" (`{conv['latest_model']}`)"
+                        if conv.get("latest_model")
+                        else ""
+                    ),
+                    "",
+                ]
+            )
+            _append_markdown_model_table(lines, conv_models, conv_totals)
+            _append_markdown_subagents(
+                lines,
+                main_totals=conv_main_totals,
+                subagents=conv.get("subagents") or [],
+                sub_totals=conv.get("subagent_totals") or _totals_from_models([]),
+                unreadable=conv.get("unreadable_subagents") or [],
+                heading_prefix="####",
+            )
+            lines.append("")
+
+    lines.extend(
+        [
+            "> [!NOTE]",
+            "> Counts reflect completed steps recorded in `transcript.jsonl` "
+            "within the selected time window; any currently in-flight assistant response "
+            "is recorded after the turn completes.",
         ]
     )
     return "\n".join(lines)
@@ -899,59 +2391,84 @@ def format_text(report: Mapping[str, Any]) -> str:
         ]
     )
 
-    if not models:
-        lines.append("No model usage steps recorded yet.")
-    else:
-        show_cache_write = totals.get("cache_creation_tokens", 0) > 0
-        show_thinking = totals.get("thinking_tokens", 0) > 0
-        headers, rows = _model_table_rows(models, totals, show_cache_write, show_thinking)
-        widths = [
-            max(len(headers[i]), *(len(r[i]) for r in rows))
-            for i in range(len(headers))
+    _append_text_model_table(lines, models, totals)
+    _append_text_subagents(
+        lines,
+        main_totals=main_totals,
+        subagents=subagents,
+        sub_totals=report.get("subagent_totals") or _totals_from_models([]),
+        unreadable=unreadable,
+    )
+    _append_text_quota(lines, report.get("quota"))
+
+    lines.append("")
+    lines.append("Note: In-flight assistant response is recorded once the turn completes.")
+    return "\n".join(lines)
+
+
+def format_all_text(report: Mapping[str, Any]) -> str:
+    """Render a multi-conversation windowed token usage report as plain text."""
+    window = report.get("window") or {}
+    label = window.get("label") or "Selected Window"
+    conversations = report.get("conversations") or []
+    combined_models = report.get("combined_models") or []
+    combined_totals = report.get("combined_totals") or _totals_from_models([])
+    model_names = [m["model"] for m in combined_models]
+    reset_suffix = _format_window_reset_suffix(window, markdown=False)
+
+    lines: List[str] = [
+        f"Token Usage Summary ({label})",
+        f"Window          : {window.get('since', '-')} to {window.get('until', '-')}{reset_suffix}",
+    ]
+    if window.get("fallback_reason"):
+        lines.append(f"Window Note     : {window['fallback_reason']}")
+    lines.extend(
+        [
+            f"Conversations   : {report.get('conversation_count', len(conversations))}",
+            f"Grand Total     : {combined_totals['total_tokens']:,} tokens ({combined_totals['calls']:,} calls)",
+            f"Models Consumed : {', '.join(model_names) if model_names else 'none recorded'}",
+            "",
         ]
+    )
 
-        def _fmt_row(cells: List[str]) -> str:
-            parts = [cells[0].ljust(widths[0])]
-            for i in range(1, len(cells)):
-                parts.append(cells[i].rjust(widths[i]))
-            return "  ".join(parts)
+    _append_text_model_table(
+        lines,
+        combined_models,
+        combined_totals,
+        empty_message="No conversations with model usage found in this time window.",
+    )
 
-        lines.append(_fmt_row(headers))
-        lines.append("  ".join("-" * w for w in widths))
-        for idx, row in enumerate(rows):
-            if idx == len(rows) - 1:
-                lines.append("  ".join("-" * w for w in widths))
-            lines.append(_fmt_row(row))
-        if show_thinking:
-            lines.append("")
-            lines.append("* Thinking tokens are shown for reference only (not added to Total Tokens).")
-
-    if subagents:
-        sub_totals = report.get("subagent_totals") or _totals_from_models([])
+    for conv in conversations:
+        conv_id = conv.get("conversation_id") or "unknown"
+        conv_name = conv.get("conversation_name") or "(untitled)"
+        conv_models = conv.get("combined_models") or conv.get("models") or []
+        conv_totals = conv.get("combined_totals") or conv.get("totals") or _totals_from_models([])
+        conv_main_totals = conv.get("totals") or _totals_from_models([])
+        conv_model_names = [m["model"] for m in conv_models]
         lines.extend(
             [
                 "",
-                f"Main conversation : {main_totals['total_tokens']:,} tokens ({main_totals['calls']:,} calls)",
-                f"Subagents ({len(subagents)})     : {sub_totals['total_tokens']:,} tokens ({sub_totals['calls']:,} calls)",
+                "=" * 80,
+                f"Conversation    : {conv_name}",
+                f"Conversation ID : {conv_id}",
+                f"Last Activity   : {conv.get('last_activity') or '-'}",
+                f"Grand Total     : {conv_totals['total_tokens']:,} tokens ({conv_totals['calls']:,} calls)",
+                f"Models Consumed : {', '.join(conv_model_names) if conv_model_names else 'none recorded'}",
+                f"Latest Context  : {conv.get('latest_context_tokens', 0):,} tokens"
+                + (f" ({conv['latest_model']})" if conv.get("latest_model") else ""),
+                "",
             ]
         )
-        for sub in subagents:
-            sub_models = ", ".join(m["model"] for m in sub["models"]) or "none"
-            role = f" [{sub['role']}]" if sub.get("role") else ""
-            lines.append(
-                f"  - {sub['conversation_id']}{role}: "
-                f"{sub['totals']['total_tokens']:,} tokens ({sub_models})"
-            )
+        _append_text_model_table(lines, conv_models, conv_totals)
+        _append_text_subagents(
+            lines,
+            main_totals=conv_main_totals,
+            subagents=conv.get("subagents") or [],
+            sub_totals=conv.get("subagent_totals") or _totals_from_models([]),
+            unreadable=conv.get("unreadable_subagents") or [],
+        )
 
-    if unreadable:
-        lines.append("")
-        lines.append("Inaccessible subagents:")
-        for entry in unreadable:
-            role = f" [{entry['role']}]" if entry.get("role") else ""
-            lines.append(
-                f"  - {entry['conversation_id']}{role}: {entry.get('error', 'unreadable')}"
-            )
-
+    _append_text_quota(lines, report.get("quota"))
     lines.append("")
     lines.append("Note: In-flight assistant response is recorded once the turn completes.")
     return "\n".join(lines)
@@ -960,6 +2477,30 @@ def format_text(report: Mapping[str, Any]) -> str:
 def format_json(report: Mapping[str, Any]) -> str:
     """Render a conversation token usage report as pretty-printed JSON."""
     return json.dumps(report, indent=2)
+
+
+def format_all_json(report: Mapping[str, Any]) -> str:
+    """Render a multi-conversation token usage report as pretty-printed JSON."""
+    return json.dumps(report, indent=2)
+
+
+def format_all_statusline(report: Mapping[str, Any]) -> str:
+    """Render a compact single-line summary for multi-conversation usage."""
+    count = int(report.get("conversation_count", len(report.get("conversations") or [])))
+    totals = report.get("combined_totals") or _totals_from_models([])
+    models = report.get("combined_models") or []
+    if count == 0 or (totals.get("calls", 0) == 0 and totals.get("total_tokens", 0) == 0):
+        return f"Conversations: {count} | Tokens: 0"
+    total_str = format_compact_tokens(totals["total_tokens"])
+    in_str = format_compact_tokens(totals["input_tokens"])
+    cache_str = format_compact_tokens(totals["cache_read_tokens"])
+    out_str = format_compact_tokens(totals["output_tokens"])
+    model_names = [m["model"] for m in models]
+    models_part = ", ".join(model_names) if model_names else "unknown"
+    return (
+        f"Conversations: {count} | Tokens: {total_str} "
+        f"(in {in_str} | cache {cache_str} | out {out_str}) | Models: {models_part}"
+    )
 
 
 def format_statusline(
@@ -1029,7 +2570,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--format",
-        choices=("markdown", "text", "json", "statusline"),
+        choices=("markdown", "artifact", "text", "json", "statusline"),
         default="markdown",
         help="Output format (default: markdown).",
     )
@@ -1037,6 +2578,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--no-subagents",
         action="store_true",
         help="Exclude spawned subagent conversations from totals.",
+    )
+    parser.add_argument(
+        "--no-quota",
+        action="store_true",
+        help="Skip fetching 5-hour and weekly rolling quota from `agy usage --json`.",
+    )
+    parser.add_argument(
+        "--agy-bin",
+        help="Optional explicit path to the `agy` CLI executable for quota queries.",
+    )
+    parser.add_argument(
+        "--all",
+        nargs="?",
+        const=_ALL_DEFAULT_SENTINEL,
+        default=None,
+        metavar="HOURS|5h|weekly",
+        help=(
+            "Display usage across all conversations active in the last N hours "
+            "(default: 24), or in the current rolling quota bucket ('5h' or 'weekly')."
+        ),
+    )
+    parser.add_argument(
+        "--hours",
+        metavar="HOURS|5h|weekly",
+        help=(
+            "Window for --all: positive number of hours, '5h' (current 5-hour "
+            "rolling bucket), or 'weekly' (current weekly rolling bucket). Implies --all."
+        ),
     )
     parser.add_argument(
         "--statusline-stdin",
@@ -1049,6 +2618,51 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+
+    all_mode = args.all is not None or args.hours is not None
+    if all_mode:
+        if args.all is not None and args.all != _ALL_DEFAULT_SENTINEL and args.hours is not None:
+            print(
+                "Error: Specify a window with either --all VALUE or --hours VALUE, not both.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.conversation_id or args.transcript_path or args.statusline_stdin:
+            print(
+                "Error: --all / --hours cannot be combined with "
+                "--conversation-id, --transcript-path, or --statusline-stdin.",
+                file=sys.stderr,
+            )
+            return 2
+
+        window_spec = args.hours if args.hours is not None else args.all
+        include_quota = args.format != "statusline" and not args.no_quota
+        try:
+            report = analyze_all_conversations(
+                window_spec=window_spec,
+                app_data_dir=args.app_data_dir,
+                include_subagents=not args.no_subagents,
+                include_quota=include_quota,
+                agy_bin=args.agy_bin,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.format == "markdown":
+            print(format_all_markdown(report))
+        elif args.format == "artifact":
+            print(format_all_artifact(report))
+        elif args.format == "text":
+            print(format_all_text(report))
+        elif args.format == "json":
+            print(format_all_json(report))
+        elif args.format == "statusline":
+            print(format_all_statusline(report))
+        return 0
 
     transcript_path = args.transcript_path
     conversation_id = args.conversation_id
@@ -1077,6 +2691,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 conversation_id=conversation_id,
                 app_data_dir=args.app_data_dir,
                 include_subagents=not args.no_subagents,
+                include_quota=False,
             )
         except (FileNotFoundError, ValueError, OSError):
             print(format_statusline(None, fallback_model=fallback_model))
@@ -1084,12 +2699,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(format_statusline(report, fallback_model=fallback_model))
         return 0
 
+    include_quota = args.format != "statusline" and not args.no_quota
     try:
         report = analyze_conversation(
             transcript_path=transcript_path,
             conversation_id=conversation_id,
             app_data_dir=args.app_data_dir,
             include_subagents=not args.no_subagents,
+            include_quota=include_quota,
+            agy_bin=args.agy_bin,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1097,6 +2715,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.format == "markdown":
         print(format_markdown(report))
+    elif args.format == "artifact":
+        print(format_artifact(report))
     elif args.format == "text":
         print(format_text(report))
     elif args.format == "json":
