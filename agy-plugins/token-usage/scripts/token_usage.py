@@ -62,6 +62,144 @@ BUCKET_DURATIONS: Dict[str, timedelta] = {
 }
 PBTXT_TITLE_RE = re.compile(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"')
 
+CONTEXT_WARNING_PERCENT = 80.0
+
+# Known model maximum context window sizes (tokens), ordered specific-before-general.
+MODEL_MAX_CONTEXT_PREFIXES: Tuple[Tuple[str, int], ...] = (
+    ("gemini-1.5-pro", 2_097_152),
+    ("gemini-4-neon", 1_048_576),
+    ("gemini-4-carbon", 1_048_576),
+    ("gemini-4-hydrogen", 1_048_576),
+    ("gemini-helium", 1_048_576),
+    ("gemini-pro-orchestrator", 1_048_576),
+    ("gemini-flash-worker", 1_048_576),
+    ("gemini-3", 1_048_576),
+    ("gemini-2.5", 1_048_576),
+    ("gemini-2.0", 1_048_576),
+    ("gemini-1.5-flash", 1_048_576),
+    ("claude-opus-5-5", 1_000_000),
+    ("claude-sonnet-5-5", 1_000_000),
+    ("claude-opus-4-6", 1_000_000),
+    ("claude-sonnet-4-6", 1_000_000),
+    ("claude-opus-4", 200_000),
+    ("claude-sonnet-4", 200_000),
+    ("claude-haiku-4", 200_000),
+    ("claude-3-", 200_000),
+    ("gpt-4.1", 1_047_576),
+    ("gpt-5", 400_000),
+    ("gpt-4o", 128_000),
+    ("gpt-oss", 128_000),
+    ("o1", 200_000),
+    ("o3", 200_000),
+    ("o4", 200_000),
+)
+
+
+def _parse_env_model_context_limits(
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, int]:
+    """Parse TOKEN_USAGE_MODEL_CONTEXT_LIMITS JSON mapping into {prefix: positive int}."""
+    environ = env if env is not None else os.environ
+    raw = environ.get("TOKEN_USAGE_MODEL_CONTEXT_LIMITS")
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    limits: Dict[str, int] = {}
+    for key, val in parsed.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            continue
+        limits[key.strip().lower()] = val
+    return limits
+
+
+def resolve_model_max_context(
+    model: Optional[str],
+    override_max_tokens: Optional[int] = None,
+    runtime_max_tokens: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Resolve maximum context window tokens and source for the given model."""
+    if override_max_tokens is not None:
+        if isinstance(override_max_tokens, bool) or not isinstance(override_max_tokens, int) or override_max_tokens <= 0:
+            raise ValueError(
+                f"max_context_tokens must be a positive integer, got {override_max_tokens!r}"
+            )
+        return override_max_tokens, "override"
+
+    if (
+        runtime_max_tokens is not None
+        and not isinstance(runtime_max_tokens, bool)
+        and isinstance(runtime_max_tokens, int)
+        and runtime_max_tokens > 0
+    ):
+        return runtime_max_tokens, "runtime"
+
+    model_key = model.strip().lower() if isinstance(model, str) and model.strip() else ""
+    if not model_key:
+        return None, None
+
+    env_limits = _parse_env_model_context_limits(env)
+    if env_limits:
+        if model_key in env_limits:
+            return env_limits[model_key], "env_override"
+        best_prefix: Optional[str] = None
+        for prefix in env_limits:
+            if model_key.startswith(prefix):
+                if best_prefix is None or len(prefix) > len(best_prefix):
+                    best_prefix = prefix
+        if best_prefix is not None:
+            return env_limits[best_prefix], "env_override"
+
+    for prefix, limit in MODEL_MAX_CONTEXT_PREFIXES:
+        if model_key.startswith(prefix):
+            return limit, "known_model_table"
+
+    return None, None
+
+
+def build_context_window_info(
+    used_tokens: int,
+    input_tokens: int,
+    model: Optional[str],
+    max_tokens: Optional[int] = None,
+    source: Optional[str] = None,
+    runtime_used_percent: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Build structured context window utilization metadata."""
+    used = max(0, int(used_tokens or 0))
+    inp = max(0, int(input_tokens or 0))
+    out = max(0, used - inp)
+    if max_tokens is not None and max_tokens > 0:
+        if used > 0 or runtime_used_percent is None:
+            used_percent: Optional[float] = round((used / max_tokens) * 100.0, 1)
+        else:
+            used_percent = round(float(runtime_used_percent), 1)
+        remaining_tokens: Optional[int] = max(0, max_tokens - used)
+    else:
+        used_percent = (
+            round(float(runtime_used_percent), 1)
+            if runtime_used_percent is not None
+            else None
+        )
+        remaining_tokens = None
+    return {
+        "used_tokens": used,
+        "input_tokens": inp,
+        "output_tokens": out,
+        "max_tokens": max_tokens,
+        "used_percent": used_percent,
+        "remaining_tokens": remaining_tokens,
+        "model": model,
+        "source": source,
+    }
+
 
 def find_agy_executable(
     agy_bin: Optional[str] = None,
@@ -1197,6 +1335,7 @@ def _parse_steps_usage(
     buckets: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     latest_context_tokens = 0
+    latest_context_input_tokens = 0
     latest_model: Optional[str] = None
     last_activity_dt: Optional[datetime] = None
     fallback_mtime_dt: Optional[datetime] = None
@@ -1227,6 +1366,7 @@ def _parse_steps_usage(
             order.append(model)
         _merge_bucket_values(buckets[model], rec)
         latest_context_tokens = rec["total_tokens"]
+        latest_context_input_tokens = rec["total_input_tokens"]
         latest_model = model
 
     models = [buckets[m] for m in order]
@@ -1242,6 +1382,7 @@ def _parse_steps_usage(
         "transcript_path": str(path),
         "malformed_lines": malformed_lines,
         "latest_context_tokens": latest_context_tokens,
+        "latest_context_input_tokens": latest_context_input_tokens,
         "latest_model": latest_model,
         "last_activity": _format_utc_iso(last_activity_dt) if last_activity_dt else None,
         "models": models,
@@ -1361,6 +1502,9 @@ def _analyze_recursive(
                         "models": sub_data["models"],
                         "totals": sub_data["totals"],
                         "latest_context_tokens": sub_data["latest_context_tokens"],
+                        "latest_context_input_tokens": sub_data.get(
+                            "latest_context_input_tokens", 0
+                        ),
                         "latest_model": sub_data["latest_model"],
                         "last_activity": sub_data.get("last_activity"),
                     }
@@ -1390,8 +1534,20 @@ def analyze_conversation(
     quota_data: Optional[Dict[str, Any]] = None,
     agy_bin: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    max_context_tokens: Optional[int] = None,
+    runtime_max_context_tokens: Optional[int] = None,
+    runtime_used_percent: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Resolve and analyze an Antigravity conversation (and optional subagents/quota)."""
+    if max_context_tokens is not None and (
+        isinstance(max_context_tokens, bool)
+        or not isinstance(max_context_tokens, int)
+        or max_context_tokens <= 0
+    ):
+        raise ValueError(
+            f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
+        )
+
     tx_path, resolved_cid, brain_dir, resolved_by = resolve_transcript_path(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
@@ -1417,6 +1573,21 @@ def analyze_conversation(
         _aggregate_models([s["models"] for s in main["subagents"]])[0]
     )
 
+    resolved_max_ctx, max_ctx_source = resolve_model_max_context(
+        main["latest_model"],
+        override_max_tokens=max_context_tokens,
+        runtime_max_tokens=runtime_max_context_tokens,
+        env=env,
+    )
+    ctx_info = build_context_window_info(
+        used_tokens=main["latest_context_tokens"],
+        input_tokens=main.get("latest_context_input_tokens", 0),
+        model=main["latest_model"],
+        max_tokens=resolved_max_ctx,
+        source=max_ctx_source,
+        runtime_used_percent=runtime_used_percent,
+    )
+
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
     elif include_quota:
@@ -1431,7 +1602,12 @@ def analyze_conversation(
         "include_subagents": include_subagents,
         "malformed_lines": main["malformed_lines"],
         "latest_context_tokens": main["latest_context_tokens"],
+        "latest_context_input_tokens": main.get("latest_context_input_tokens", 0),
         "latest_model": main["latest_model"],
+        "max_context_tokens": ctx_info["max_tokens"],
+        "max_context_source": ctx_info["source"],
+        "context_window_used_percent": ctx_info["used_percent"],
+        "context_window": ctx_info,
         "models": main["models"],
         "totals": main["totals"],
         "subagents": main["subagents"],
@@ -1467,10 +1643,19 @@ def analyze_all_conversations(
     agy_bin: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     now: Optional[datetime] = None,
+    max_context_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Analyze all conversations with model calls inside the specified time window."""
-    # Validate window specification before invoking external `agy usage --json`.
+    # Validate window specification and override before invoking external `agy usage --json`.
     parse_time_window_spec(window_spec)
+    if max_context_tokens is not None and (
+        isinstance(max_context_tokens, bool)
+        or not isinstance(max_context_tokens, int)
+        or max_context_tokens <= 0
+    ):
+        raise ValueError(
+            f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
+        )
 
     if quota_data is not None:
         resolved_quota: Optional[Dict[str, Any]] = quota_data
@@ -1628,6 +1813,19 @@ def analyze_all_conversations(
             datetime.fromtimestamp(meta["mtime"], tz=timezone.utc)
         )
 
+        resolved_max_ctx, max_ctx_source = resolve_model_max_context(
+            main["latest_model"],
+            override_max_tokens=max_context_tokens,
+            env=env,
+        )
+        ctx_info = build_context_window_info(
+            used_tokens=main["latest_context_tokens"],
+            input_tokens=main.get("latest_context_input_tokens", 0),
+            model=main["latest_model"],
+            max_tokens=resolved_max_ctx,
+            source=max_ctx_source,
+        )
+
         conv_report: Dict[str, Any] = {
             "conversation_id": cid,
             "conversation_name": conv_name,
@@ -1637,7 +1835,12 @@ def analyze_all_conversations(
             "include_subagents": include_subagents,
             "malformed_lines": main["malformed_lines"],
             "latest_context_tokens": main["latest_context_tokens"],
+            "latest_context_input_tokens": main.get("latest_context_input_tokens", 0),
             "latest_model": main["latest_model"],
+            "max_context_tokens": ctx_info["max_tokens"],
+            "max_context_source": ctx_info["source"],
+            "context_window_used_percent": ctx_info["used_percent"],
+            "context_window": ctx_info,
             "models": main["models"],
             "totals": main["totals"],
             "subagents": main["subagents"],
@@ -1677,6 +1880,72 @@ def format_compact_tokens(n: int) -> str:
     if abs_n >= 1_000:
         return f"{n / 1_000:.1f}k"
     return str(n)
+
+
+def format_compact_context_limit(n: int) -> str:
+    """Format a maximum context window limit compactly (e.g., 1M, 2M, 200k)."""
+    if n in (1_048_576, 1_047_576):
+        return "1M"
+    if n == 2_097_152:
+        return "2M"
+    if n >= 1_000_000:
+        if n % 1_000_000 == 0:
+            return f"{n // 1_000_000}M"
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000 and n % 1_000 == 0:
+        return f"{n // 1_000}k"
+    return format_compact_tokens(n)
+
+
+def _extract_report_context(
+    report: Mapping[str, Any],
+) -> Tuple[int, Optional[int], Optional[float], Optional[str]]:
+    ctx_obj = report.get("context_window")
+    if not isinstance(ctx_obj, Mapping):
+        ctx_obj = {}
+    used = int(report.get("latest_context_tokens") or ctx_obj.get("used_tokens") or 0)
+    raw_max = report.get("max_context_tokens")
+    if raw_max is None:
+        raw_max = ctx_obj.get("max_tokens")
+    max_ctx: Optional[int] = (
+        int(raw_max)
+        if not isinstance(raw_max, bool) and isinstance(raw_max, (int, float)) and raw_max > 0
+        else None
+    )
+    raw_pct = report.get("context_window_used_percent")
+    if raw_pct is None:
+        raw_pct = ctx_obj.get("used_percent")
+    if not isinstance(raw_pct, bool) and isinstance(raw_pct, (int, float)) and math.isfinite(float(raw_pct)):
+        used_pct: Optional[float] = float(raw_pct)
+    elif max_ctx is not None:
+        used_pct = round((used / max_ctx) * 100.0, 1)
+    else:
+        used_pct = None
+    model = report.get("latest_model") or ctx_obj.get("model")
+    model_str = str(model) if isinstance(model, str) and model else None
+    return used, max_ctx, used_pct, model_str
+
+
+def _format_context_window_summary(
+    report: Mapping[str, Any],
+    markdown: bool = True,
+    include_bar: bool = False,
+) -> str:
+    used, max_ctx, used_pct, model = _extract_report_context(report)
+    if max_ctx is not None and max_ctx > 0:
+        pct = used_pct if used_pct is not None else round((used / max_ctx) * 100.0, 1)
+        if markdown and include_bar:
+            bar = f"`{_progress_bar(pct)}`"
+            model_part = f" (`{model}`)" if model else ""
+            return f"**{used:,} / {max_ctx:,}** tokens (**{pct:.1f}%** used) {bar}{model_part}"
+        if markdown:
+            model_part = f", `{model}`" if model else ""
+            return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
+        model_part = f", {model}" if model else ""
+        return f"{used:,} / {max_ctx:,} tokens ({pct:.1f}% used{model_part})"
+    if markdown:
+        return f"{used:,} tokens" + (f" (`{model}`)" if model else "")
+    return f"{used:,} tokens" + (f" ({model})" if model else "")
 
 
 def _progress_bar(percent: float, width: int = 12) -> str:
@@ -2052,12 +2321,7 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             f"- **Grand Total Tokens**: **{totals['total_tokens']:,}**",
             f"- **Models Consumed**: {models_label}",
             f"- **Total Model Calls**: {totals['calls']:,}",
-            f"- **Latest Context Window (Main)**: {report.get('latest_context_tokens', 0):,} tokens"
-            + (
-                f" (`{report['latest_model']}`)"
-                if report.get("latest_model")
-                else ""
-            ),
+            f"- **Context Window (Main)**: {_format_context_window_summary(report, markdown=True)}",
             "",
         ]
     )
@@ -2143,12 +2407,7 @@ def format_all_markdown(report: Mapping[str, Any]) -> str:
                 f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
                 f"- **Models Consumed**: {conv_models_label}",
                 f"- **Total Model Calls**: {conv_totals['calls']:,}",
-                f"- **Latest Context Window (Main)**: {conv.get('latest_context_tokens', 0):,} tokens"
-                + (
-                    f" (`{conv['latest_model']}`)"
-                    if conv.get("latest_model")
-                    else ""
-                ),
+                f"- **Context Window (Main)**: {_format_context_window_summary(conv, markdown=True)}",
                 "",
             ]
         )
@@ -2187,9 +2446,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
 
     model_names = [m["model"] for m in models]
     models_label = ", ".join(f"`{name}`" for name in model_names) if model_names else "none recorded"
-    latest_ctx = f"{report.get('latest_context_tokens', 0):,} tokens"
-    if report.get("latest_model"):
-        latest_ctx += f" (`{report['latest_model']}`)"
+    ctx_summary = _format_context_window_summary(report, markdown=True, include_bar=True)
 
     compact_breakdown = (
         f"in {format_compact_tokens(totals['input_tokens'])}"
@@ -2206,7 +2463,7 @@ def format_artifact(report: Mapping[str, Any]) -> str:
         f"| **Grand Total Tokens** | **{totals['total_tokens']:,}** ({compact_breakdown}) |",
         f"| **Models Consumed** | {models_label} |",
         f"| **Total Model Calls** | {totals['calls']:,} |",
-        f"| **Latest Context Window** | {latest_ctx} |",
+        f"| **Context Window** | {ctx_summary} |",
     ]
     if quota and quota.get("fetched_at"):
         lines.append(f"| **Quota Checked** | `{quota['fetched_at']}` |")
@@ -2215,20 +2472,25 @@ def format_artifact(report: Mapping[str, Any]) -> str:
             "| **Resolution Note** | Fell back to the most recently modified transcript |"
         )
 
+    warnings: List[str] = []
     low_buckets = _format_low_quota_warnings(quota)
     if low_buckets:
-        lines.extend(
-            [
-                "",
-                "> [!WARNING]",
-                f"> Low rolling quota remaining: {'; '.join(low_buckets)}.",
-            ]
+        warnings.append(f"Low rolling quota remaining: {'; '.join(low_buckets)}.")
+    ctx_used, ctx_max, ctx_pct, _ = _extract_report_context(report)
+    if ctx_max is not None and ctx_pct is not None and ctx_pct >= CONTEXT_WARNING_PERCENT:
+        warnings.append(
+            f"High context window usage: {ctx_used:,} / {ctx_max:,} tokens "
+            f"({ctx_pct:.1f}% used); consider running `/compact`."
         )
-
-    _append_artifact_quota(lines, quota)
+    if warnings:
+        lines.append("")
+        lines.append("> [!WARNING]")
+        for msg in warnings:
+            lines.append(f"> {msg}")
 
     lines.extend(["", "## Models Consumed", ""])
     _append_markdown_model_table(lines, models, totals)
+    _append_artifact_quota(lines, quota)
     _append_markdown_subagents(
         lines,
         main_totals=main_totals,
@@ -2298,8 +2560,6 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
             ]
         )
 
-    _append_artifact_quota(lines, quota)
-
     lines.extend(["", "## Combined Models Consumed", ""])
     _append_markdown_model_table(
         lines,
@@ -2307,6 +2567,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
         combined_totals,
         empty_message="_No conversations with model usage found in this time window._",
     )
+    _append_artifact_quota(lines, quota)
 
     lines.extend(["", "## Conversations", ""])
     if not conversations:
@@ -2334,12 +2595,7 @@ def format_all_artifact(report: Mapping[str, Any]) -> str:
                     f"- **Grand Total Tokens**: **{conv_totals['total_tokens']:,}**",
                     f"- **Models Consumed**: {conv_models_label}",
                     f"- **Total Model Calls**: {conv_totals['calls']:,}",
-                    f"- **Latest Context Window (Main)**: {conv.get('latest_context_tokens', 0):,} tokens"
-                    + (
-                        f" (`{conv['latest_model']}`)"
-                        if conv.get("latest_model")
-                        else ""
-                    ),
+                    f"- **Context Window (Main)**: {_format_context_window_summary(conv, markdown=True, include_bar=True)}",
                     "",
                 ]
             )
@@ -2385,8 +2641,7 @@ def format_text(report: Mapping[str, Any]) -> str:
         [
             f"Grand Total     : {totals['total_tokens']:,} tokens ({totals['calls']:,} calls)",
             f"Models Consumed : {', '.join(model_names) if model_names else 'none recorded'}",
-            f"Latest Context  : {report.get('latest_context_tokens', 0):,} tokens"
-            + (f" ({report['latest_model']})" if report.get("latest_model") else ""),
+            f"Context Window  : {_format_context_window_summary(report, markdown=False)}",
             "",
         ]
     )
@@ -2454,8 +2709,7 @@ def format_all_text(report: Mapping[str, Any]) -> str:
                 f"Last Activity   : {conv.get('last_activity') or '-'}",
                 f"Grand Total     : {conv_totals['total_tokens']:,} tokens ({conv_totals['calls']:,} calls)",
                 f"Models Consumed : {', '.join(conv_model_names) if conv_model_names else 'none recorded'}",
-                f"Latest Context  : {conv.get('latest_context_tokens', 0):,} tokens"
-                + (f" ({conv['latest_model']})" if conv.get("latest_model") else ""),
+                f"Context Window  : {_format_context_window_summary(conv, markdown=False)}",
                 "",
             ]
         )
@@ -2503,24 +2757,101 @@ def format_all_statusline(report: Mapping[str, Any]) -> str:
     )
 
 
+def _format_statusline_ctx(
+    used_tokens: Optional[int],
+    max_tokens: Optional[int],
+    used_pct: Optional[float],
+) -> Optional[str]:
+    if used_tokens is not None and used_tokens > 0:
+        if max_tokens is not None and max_tokens > 0:
+            pct = (
+                used_pct
+                if used_pct is not None
+                else round((used_tokens / max_tokens) * 100.0, 1)
+            )
+            return f"{format_compact_tokens(used_tokens)}/{format_compact_context_limit(max_tokens)} ({pct:.1f}%)"
+        return format_compact_tokens(used_tokens)
+    if used_pct is not None:
+        if max_tokens is not None and max_tokens > 0:
+            return f"{used_pct:.1f}% of {format_compact_context_limit(max_tokens)}"
+        return f"{used_pct:.1f}%"
+    return None
+
+
+def _extract_context_from_statusline_payload(
+    payload: Mapping[str, Any],
+) -> Dict[str, Any]:
+    cw = payload.get("context_window")
+    if not isinstance(cw, Mapping):
+        return {"max_tokens": None, "used_percent": None, "used_tokens": None}
+
+    raw_max = cw.get("context_window_size")
+    max_tokens: Optional[int] = None
+    if not isinstance(raw_max, bool) and isinstance(raw_max, (int, float)) and raw_max > 0:
+        max_tokens = int(raw_max)
+
+    raw_pct = cw.get("used_percentage")
+    used_percent: Optional[float] = None
+    if (
+        not isinstance(raw_pct, bool)
+        and isinstance(raw_pct, (int, float))
+        and math.isfinite(float(raw_pct))
+    ):
+        used_percent = float(raw_pct)
+
+    used_tokens: Optional[int] = None
+    cur_usage = cw.get("current_usage")
+    if isinstance(cur_usage, Mapping):
+        inp = _first_present_int(cur_usage, ("input_tokens", "prompt_tokens"))
+        cr = _first_present_int(
+            cur_usage, ("cache_read_tokens", "cache_read_input_tokens", "cached_tokens")
+        )
+        cc = _first_present_int(
+            cur_usage,
+            ("cache_creation_tokens", "cache_write_tokens", "cache_creation_input_tokens"),
+        )
+        out = _first_present_int(cur_usage, ("output_tokens", "completion_tokens"))
+        if any(v is not None for v in (inp, cr, cc, out)):
+            used_tokens = max(0, inp or 0) + max(0, cr or 0) + max(0, cc or 0) + max(0, out or 0)
+
+    return {
+        "max_tokens": max_tokens,
+        "used_percent": used_percent,
+        "used_tokens": used_tokens,
+    }
+
+
 def format_statusline(
     report: Optional[Mapping[str, Any]],
     fallback_model: Optional[str] = None,
+    runtime_context: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Render a compact single-line summary for the agy CLI status line."""
+    rt = runtime_context if isinstance(runtime_context, Mapping) else {}
+    rt_used = rt.get("used_tokens")
+    rt_max = rt.get("max_tokens")
+    rt_pct = rt.get("used_percent")
+    rt_ctx_str = _format_statusline_ctx(rt_used, rt_max, rt_pct)
+
     if not report:
+        parts = ["Tokens: 0"]
+        if rt_ctx_str:
+            parts.append(f"Ctx: {rt_ctx_str}")
         if fallback_model:
-            return f"Tokens: 0 | Model: {fallback_model}"
-        return "Tokens: 0"
+            parts.append(f"Model: {fallback_model}")
+        return " | ".join(parts)
 
     totals = report.get("combined_totals") or report.get("totals") or _totals_from_models([])
     models = report.get("combined_models") or report.get("models") or []
     sub_totals = report.get("subagent_totals") or _totals_from_models([])
 
     if totals.get("calls", 0) == 0 and totals.get("total_tokens", 0) == 0:
+        parts = ["Tokens: 0"]
+        if rt_ctx_str:
+            parts.append(f"Ctx: {rt_ctx_str}")
         if fallback_model:
-            return f"Tokens: 0 | Model: {fallback_model}"
-        return "Tokens: 0"
+            parts.append(f"Model: {fallback_model}")
+        return " | ".join(parts)
 
     total_str = format_compact_tokens(totals["total_tokens"])
     in_str = format_compact_tokens(totals["input_tokens"])
@@ -2530,13 +2861,24 @@ def format_statusline(
     if sub_totals.get("total_tokens", 0) > 0:
         sub_suffix = f" (+sub {format_compact_tokens(sub_totals['total_tokens'])})"
 
+    rep_used, rep_max, rep_pct, _ = _extract_report_context(report)
+    if rep_used > 0:
+        ctx_str = _format_statusline_ctx(
+            rep_used,
+            rep_max if rep_max is not None else rt_max,
+            rep_pct if rep_pct is not None else rt_pct,
+        )
+    else:
+        ctx_str = rt_ctx_str
+    ctx_part = f" | Ctx: {ctx_str}" if ctx_str else ""
+
     model_names = [m["model"] for m in models]
     if not model_names and fallback_model:
         model_names = [fallback_model]
     models_part = ", ".join(model_names) if model_names else "unknown"
     return (
         f"Tokens: {total_str} (in {in_str} | cache {cache_str} | out {out_str})"
-        f"{sub_suffix} | Models: {models_part}"
+        f"{sub_suffix}{ctx_part} | Models: {models_part}"
     )
 
 
@@ -2589,6 +2931,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional explicit path to the `agy` CLI executable for quota queries.",
     )
     parser.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=None,
+        help="Override the current model's maximum context window size (positive integer tokens).",
+    )
+    parser.add_argument(
         "--all",
         nargs="?",
         const=_ALL_DEFAULT_SENTINEL,
@@ -2619,6 +2967,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.max_context_tokens is not None and args.max_context_tokens <= 0:
+        print(
+            f"Error: --max-context-tokens must be a positive integer, got {args.max_context_tokens}.",
+            file=sys.stderr,
+        )
+        return 2
+
     all_mode = args.all is not None or args.hours is not None
     if all_mode:
         if args.all is not None and args.all != _ALL_DEFAULT_SENTINEL and args.hours is not None:
@@ -2644,6 +2999,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 include_subagents=not args.no_subagents,
                 include_quota=include_quota,
                 agy_bin=args.agy_bin,
+                max_context_tokens=args.max_context_tokens,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -2667,6 +3023,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     transcript_path = args.transcript_path
     conversation_id = args.conversation_id
     fallback_model: Optional[str] = None
+    runtime_ctx: Dict[str, Any] = {"max_tokens": None, "used_percent": None, "used_tokens": None}
 
     if args.statusline_stdin:
         raw_stdin = sys.stdin.read().strip()
@@ -2677,6 +3034,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 payload = {}
             if isinstance(payload, Mapping):
                 fallback_model = _extract_model_from_statusline_payload(payload)
+                runtime_ctx = _extract_context_from_statusline_payload(payload)
                 if not transcript_path and isinstance(payload.get("transcript_path"), str):
                     tx = payload["transcript_path"].strip()
                     if tx:
@@ -2692,11 +3050,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                 app_data_dir=args.app_data_dir,
                 include_subagents=not args.no_subagents,
                 include_quota=False,
+                max_context_tokens=args.max_context_tokens,
+                runtime_max_context_tokens=runtime_ctx["max_tokens"],
+                runtime_used_percent=runtime_ctx["used_percent"],
             )
         except (FileNotFoundError, ValueError, OSError):
-            print(format_statusline(None, fallback_model=fallback_model))
+            print(
+                format_statusline(
+                    None,
+                    fallback_model=fallback_model,
+                    runtime_context=runtime_ctx,
+                )
+            )
             return 0
-        print(format_statusline(report, fallback_model=fallback_model))
+        print(
+            format_statusline(
+                report,
+                fallback_model=fallback_model,
+                runtime_context=runtime_ctx,
+            )
+        )
         return 0
 
     include_quota = args.format != "statusline" and not args.no_quota
@@ -2708,6 +3081,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             include_subagents=not args.no_subagents,
             include_quota=include_quota,
             agy_bin=args.agy_bin,
+            max_context_tokens=args.max_context_tokens,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

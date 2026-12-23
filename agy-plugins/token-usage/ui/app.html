@@ -206,6 +206,25 @@
       white-space: nowrap;
     }
 
+    .kpi-bar-track {
+      margin-top: 5px;
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--bg-tertiary);
+      overflow: hidden;
+    }
+
+    .kpi-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .kpi-bar-fill.ok { background: var(--bar-ok); }
+    .kpi-bar-fill.warn { background: var(--bar-warn); }
+    .kpi-bar-fill.low { background: var(--bar-low); }
+
     .card {
       background: var(--bg-secondary);
       border: 1px solid var(--border-secondary);
@@ -605,6 +624,12 @@
         return "low";
       }
 
+      function ctxTone(pct) {
+        if (pct >= 80) return "low";
+        if (pct >= 60) return "warn";
+        return "ok";
+      }
+
       function clearChildren(node) {
         while (node.firstChild) {
           node.removeChild(node.firstChild);
@@ -647,9 +672,41 @@
         grid.appendChild(totalCard);
 
         var ctxCard = makeEl("div", "kpi");
-        ctxCard.appendChild(makeEl("div", "kpi-label", "Latest Context"));
-        ctxCard.appendChild(makeEl("div", "kpi-value", fmtInt(report.latest_context_tokens || 0)));
-        ctxCard.appendChild(makeEl("div", "kpi-sub", report.latest_model || "none"));
+        var ctxObj = report.context_window && typeof report.context_window === "object"
+          ? report.context_window
+          : {};
+        var usedCtx = Number(report.latest_context_tokens || ctxObj.used_tokens || 0);
+        var maxCtx = Number(report.max_context_tokens || ctxObj.max_tokens || 0);
+        var rawCtxPct = (
+          report.context_window_used_percent !== undefined && report.context_window_used_percent !== null
+            ? report.context_window_used_percent
+            : ctxObj.used_percent
+        );
+        var ctxModel = report.latest_model || ctxObj.model || "";
+        ctxCard.appendChild(makeEl("div", "kpi-label", "Context Window"));
+        ctxCard.appendChild(makeEl("div", "kpi-value", fmtInt(usedCtx)));
+        if (Number.isFinite(maxCtx) && maxCtx > 0) {
+          var ctxPct = (
+            rawCtxPct !== undefined && rawCtxPct !== null && Number.isFinite(Number(rawCtxPct))
+              ? Number(rawCtxPct)
+              : (usedCtx / maxCtx) * 100
+          );
+          var clampedCtxPct = Math.max(0, Math.min(100, ctxPct));
+          var ctxTrack = makeEl("div", "kpi-bar-track");
+          var ctxFill = makeEl("div", "kpi-bar-fill " + ctxTone(ctxPct));
+          ctxFill.style.width = clampedCtxPct.toFixed(1) + "%";
+          ctxTrack.appendChild(ctxFill);
+          ctxCard.appendChild(ctxTrack);
+          var ctxSub = fmtPct(ctxPct) + " of " + fmtInt(maxCtx) + (ctxModel ? " · " + ctxModel : "");
+          ctxCard.appendChild(makeEl("div", "kpi-sub", ctxSub));
+          ctxCard.setAttribute(
+            "title",
+            fmtInt(usedCtx) + " / " + fmtInt(maxCtx) + " tokens (" + fmtPct(ctxPct) + " used)" +
+            (ctxModel ? " · " + ctxModel : "")
+          );
+        } else {
+          ctxCard.appendChild(makeEl("div", "kpi-sub", ctxModel || "none"));
+        }
         grid.appendChild(ctxCard);
 
         var cacheCard = makeEl("div", "kpi");
@@ -895,8 +952,8 @@
 
         clearChildren(elContent);
         elContent.appendChild(renderKpiGrid(report));
-        elContent.appendChild(renderQuotaCard(report.quota));
         elContent.appendChild(renderModelsCard(report));
+        elContent.appendChild(renderQuotaCard(report.quota));
 
         var subCard = renderSubagentsCard(report);
         if (subCard) elContent.appendChild(subCard);

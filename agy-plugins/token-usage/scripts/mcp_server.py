@@ -58,7 +58,8 @@ TOOL_DEFINITION: Dict[str, Any] = {
     "name": TOOL_NAME,
     "description": (
         "Return the total number of tokens consumed (uncached input, cache read, "
-        "optional cache write, output, grand total, cache hit rate, and latest context size), "
+        "optional cache write, output, grand total, cache hit rate, current context "
+        "window size, and current model maximum context capacity), "
         "every model used by the current Antigravity conversation (optionally including "
         "spawned subagents), and the remaining 5-hour and weekly rolling quota from "
         "`agy usage --json`. Pass conversation_id and app_data_dir from <user_information> "

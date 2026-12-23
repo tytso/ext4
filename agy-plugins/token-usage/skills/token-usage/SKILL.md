@@ -2,11 +2,12 @@
 name: token-usage
 description: >-
   Displays the total number of tokens consumed (uncached input, cache read,
-  optional cache write, output, grand total, cache hit rate, and latest context
-  window size), every model used by the current Antigravity conversation
-  (including spawned subagents), and the remaining 5-hour and weekly rolling
-  quota. Use when the user invokes /token-usage or asks how many tokens, which
-  models, or how much quota remains for the current conversation.
+  optional cache write, output, grand total, cache hit rate, current context
+  window size, and current model maximum context size), every model used by the
+  current Antigravity conversation (including spawned subagents), and the
+  remaining 5-hour and weekly rolling quota. Use when the user invokes
+  /token-usage or asks how many tokens, which models, or how much quota remains
+  for the current conversation.
 ---
 
 # Token Usage
@@ -63,8 +64,10 @@ the **Artifacts** side pane.
 
 3. **Chat response**:
    - **If `token_usage.md` was written**: Reply concisely with a 1-line
-     headline containing the exact grand total tokens, models consumed, and
-     primary 5-hour / weekly quota remaining, plus a clickable link
+     headline containing the exact grand total tokens, models consumed,
+     current context window size (and model maximum context size / `% used`
+     when available, e.g. `Context: 174,929 / 1,048,576 (16.7%)`), and primary
+     5-hour / weekly quota remaining, plus a clickable link
      `[token_usage.md](file://<Artifact Directory Path>/token_usage.md)` rather
      than duplicating the full tables in chat.
    - **If no `Artifact Directory Path` is available (or inline-only was

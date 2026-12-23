@@ -27,6 +27,12 @@ Control / headless `agy`.
 - **Exact Antigravity token accounting**: Treats `input_tokens` (uncached) and
   `cache_read_tokens` as disjoint counts (`total = input + cache_read + cache_write + output`),
   with optional `thinking_tokens` shown for reference without double-counting.
+- **Context window size & model limit**: Reports the latest main-conversation
+  context window size alongside the active model's maximum context capacity and
+  percentage used (from `--max-context-tokens`, live `statusLine` stdin
+  telemetry, `TOKEN_USAGE_MODEL_CONTEXT_LIMITS`, or the built-in model table),
+  with a fill bar and `>= 80%` `/compact` warning in the Artifacts dashboard
+  and side panel.
 - **5-hour & weekly rolling quota**: Queries the official `agy usage --json`
   command (cached in-memory for 30s inside the MCP server) and renders
   remaining percentages, progress bars, and reset countdowns.
@@ -92,6 +98,9 @@ python3 scripts/token_usage.py --format statusline
 # Skip quota lookup or exclude subagents
 python3 scripts/token_usage.py --no-quota --no-subagents
 
+# Override the active model's maximum context window size (tokens)
+python3 scripts/token_usage.py --max-context-tokens 256000
+
 # All conversations active in the last 24 hours (default)
 python3 scripts/token_usage.py --all
 
@@ -104,8 +113,10 @@ python3 scripts/token_usage.py --all --hours 5h --format text
 
 ### 4. Optional `agy` CLI Live Status Line
 
-Display live token and model usage in the `agy` terminal status bar (does
-**not** invoke `agy usage --json` on status-line refresh ticks):
+Display live token, context window (`Ctx: <used>/<max> (<pct>%)`), and model
+usage in the `agy` terminal status bar (does **not** invoke `agy usage --json`
+on status-line refresh ticks; reads `context_window.context_window_size` from
+stdin when provided):
 
 ```text
 /statusline /path/to/token-usage/scripts/statusline.py
@@ -169,3 +180,6 @@ agy plugin validate --strict /path/to/token-usage
   in-flight assistant response is recorded after the turn finishes.
 - Inaccessible subagent transcripts (e.g., restricted by sandbox permissions)
   are listed under **Inaccessible Subagents** without failing the report.
+- Set `TOKEN_USAGE_MODEL_CONTEXT_LIMITS` to a JSON object mapping model IDs or
+  prefixes to positive integers (e.g., `{"my-model": 512000}`) to override
+  built-in context window limits.
